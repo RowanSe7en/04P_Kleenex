@@ -1,0 +1,1628 @@
+#!/bin/bash
+# Kleenex — safe, evidence-based disk cleanup for Linux desktops
+# Made for 1337 Ubuntu PCs · Made by Bilal Rouane — 42 intra: brouane
+#
+# DESIGN RULES (v2 rewrite)
+#  1. Detect, never assume. Every app is looked up as APT/native, Flatpak
+#     (user + system), Snap and AppImage. "No ~/.var/app/<id>" never means
+#     "not installed": installation and data location are separate facts.
+#  2. Plan first, then act. Every run builds ONE plan (exact absolute paths,
+#     sizes, reasons). --safe-dry-run prints that plan; a real run executes
+#     that same plan. Overlapping targets are collapsed, never double counted.
+#  3. Allow-list, not deny-list. Only named, known-disposable cache/log/temp
+#     directories are ever planned. A second, independent guard
+#     (guard_target) refuses anything protected even if a bug planned it.
+#  4. Profiles, logins, cookies, history, sessions, extensions and their
+#     data, settings, vaults, instances and virtualenvs are never targeted by
+#     any cleanup. Only --wipe can remove an app's data, and only for apps
+#     you name explicitly (or --all, with typed confirmation).
+#  5. Uncertain => skip. Re-downloadable or site-managed data (CacheStorage,
+#     downloaded models, game assets...) is tagged "extra": --safe includes it,
+#     but never while the owning app is running.
+#
+# Environment knobs: NO_COLOR, FORCE_COLOR. Test hooks (not for normal use):
+# KLEENEX_SYSTEM_PATH, KLEENEX_EXTRA_BIN_DIRS, KLEENEX_FLATPAK_SYSTEM_DIR,
+# KLEENEX_SNAP_DIRS, KLEENEX_TMP_DIR, KLEENEX_ASSUME_TTY.
+
+# Run under bash even when launched as `zsh kleenex` or `sh kleenex`.
+if [ -z "${BASH_VERSION:-}" ]; then
+	if [ -x /bin/bash ]; then
+		exec /bin/bash "$0" "$@"
+	fi
+	printf 'kleenex: bash is required.\n' >&2
+	exit 2
+fi
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+	printf 'kleenex: bash 4 or newer is required (found %s).\n' "$BASH_VERSION" >&2
+	exit 2
+fi
+
+set -u
+set -o pipefail
+shopt -s nullglob
+
+readonly KLEENEX_VERSION="2.0.0"
+SCRIPT_NAME="${0##*/}"
+
+###############################################################################
+# COMMAND RESOLUTION (independent of the caller's shell, aliases and PATH)
+###############################################################################
+# System directories are searched FIRST, then the caller's PATH. Aliases and
+# shell functions never apply inside a script. Required tools are resolved to
+# absolute paths once; if any is missing the script stops and says which.
+
+SYSTEM_PATH="${KLEENEX_SYSTEM_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+EXTRA_BIN_DIRS="${KLEENEX_EXTRA_BIN_DIRS:-}"
+CMD_RM="" CMD_DU="" CMD_DF="" CMD_FIND="" CMD_MKTEMP=""
+CMD_DPKG_QUERY="" CMD_FLATPAK=""
+REQUIRED_CMDS=(rm du df find mktemp)
+
+find_cmd() {
+	# find_cmd name [extra-dirs-first]  -> prints absolute path, or returns 1
+	local name="$1" extra="${2:-}" dir
+	local -a dirs=()
+	local IFS=:
+	read -r -a dirs <<< "${extra}:${SYSTEM_PATH}:${PATH:-}"
+	for dir in "${dirs[@]}"; do
+		[ -n "$dir" ] || continue
+		if [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+			printf '%s' "$dir/$name"
+			return 0
+		fi
+	done
+	return 1
+}
+
+resolve_commands() {
+	local c path
+	MISSING_CMDS=()
+	for c in "${REQUIRED_CMDS[@]}"; do
+		if path="$(find_cmd "$c")"; then
+			case "$c" in
+				rm) CMD_RM="$path" ;;
+				du) CMD_DU="$path" ;;
+				df) CMD_DF="$path" ;;
+				find) CMD_FIND="$path" ;;
+				mktemp) CMD_MKTEMP="$path" ;;
+			esac
+		else
+			MISSING_CMDS+=("$c")
+		fi
+	done
+	# Optional tools: missing ones only reduce detection detail.
+	CMD_DPKG_QUERY="$(find_cmd dpkg-query "$EXTRA_BIN_DIRS")" || CMD_DPKG_QUERY=""
+	CMD_FLATPAK="$(find_cmd flatpak "$EXTRA_BIN_DIRS")" || CMD_FLATPAK=""
+}
+
+###############################################################################
+# OPTIONS / STATE
+###############################################################################
+
+DRY_RUN=0 PRINT_ITEMS=0 ANALYZE=0 VERBOSE=0 AUTO_YES=0
+DO_SAFE=0 DO_TRASH=0 DO_WIPE=0 WIPE_ALL=0 WITH_EXT=0 NO_COLOR_FLAG=0
+ONLY_CATS=()
+declare -A WIPE_SEL=()
+declare -A SEL_CAT=()           # categories selected for this run
+INTERACTIVE=0
+ERRLOG=""
+
+ALL_CATS=(general python tmp vscode chrome brave firefox discord spotify zen obsidian prism trash)
+SAFE_CATS=(general python tmp vscode chrome brave firefox discord spotify zen obsidian prism)
+WIPE_APPS=(chrome brave firefox discord spotify zen vscode)
+
+declare -A CAT_LABEL=(
+	[general]="General" [python]="Python & dev" [tmp]="Temp files" [vscode]="VS Code"
+	[chrome]="Google Chrome" [brave]="Brave" [firefox]="Firefox" [discord]="Discord"
+	[spotify]="Spotify" [zen]="Zen Browser" [obsidian]="Obsidian" [prism]="Prism Launcher"
+	[trash]="Trash" [wipe]="Wipe"
+)
+declare -A CAT_DESC=(
+	[general]="Zsh/XDG caches, thumbnails, desktop leftovers"
+	[python]="Package-manager caches, __pycache__, tool caches  (virtualenvs untouched)"
+	[tmp]="Your own files in /tmp older than 7 days  (locks, sockets, credentials skipped)"
+	[vscode]="Caches & logs only  (settings, extensions, workspace state & history kept)"
+	[chrome]="Caches & crash/metrics data  (profiles, logins, extensions kept)"
+	[brave]="Caches & crash/metrics data  (profiles, logins, extensions kept)"
+	[firefox]="Caches only  (profiles, logins, extensions kept)"
+	[discord]="Electron caches only  (login & settings kept)"
+	[spotify]="Electron caches only  (login, settings & offline music kept)"
+	[zen]="Caches only  (profiles, logins, extensions kept)"
+	[obsidian]="Electron caches only  (vaults, plugins & settings kept)"
+	[prism]="Launcher logs & cache  (instances, worlds, mods, accounts kept)"
+	[trash]="IRREVERSIBLE: permanently empties your Trash"
+	[wipe]="Removes an app's whole local data  (history, logins, sessions, settings)"
+)
+
+###############################################################################
+# UI
+###############################################################################
+
+init_colors() {
+	if [ "$NO_COLOR_FLAG" -eq 0 ] && { [ -t 1 ] || [ -n "${FORCE_COLOR:-}" ]; } \
+		&& [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+		C_RESET=$'\033[0m' C_BOLD=$'\033[1m'
+		C_ACCENT=$'\033[38;5;39m' C_INFO=$'\033[38;5;75m' C_OK=$'\033[38;5;78m'
+		C_WARN=$'\033[38;5;221m' C_ERR=$'\033[38;5;203m' C_MUTED=$'\033[38;5;245m'
+	else
+		C_RESET="" C_BOLD="" C_ACCENT="" C_INFO="" C_OK="" C_WARN="" C_ERR="" C_MUTED=""
+	fi
+}
+init_colors
+
+ui_ok()   { printf "  %s✔%s %s\n" "$C_OK" "$C_RESET" "$*"; }
+ui_info() { printf "  %s›%s %s\n" "$C_INFO" "$C_RESET" "$*"; }
+ui_warn() { printf "  %s⚠ %s%s\n" "$C_WARN" "$*" "$C_RESET"; }
+ui_err()  { printf "  %s✖ %s%s\n" "$C_ERR" "$*" "$C_RESET" >&2; }
+die()     { local code="$1"; shift; ui_err "$*"; exit "$code"; }
+
+fg256() { [ -n "$C_RESET" ] && printf '\033[38;5;%sm' "$1"; }
+
+rule() {
+	local i line=""
+	for ((i = 0; i < 62; i++)); do line+="─"; done
+	printf "  %s%s%s\n" "$C_MUTED" "$line" "$C_RESET"
+}
+
+heading() { printf "\n  %s▌%s %s%s%s\n" "$C_ACCENT" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"; }
+kv() { printf "    %s%-12s%s %s%s%s\n" "$C_MUTED" "$1" "$C_RESET" "${3:-$C_BOLD}" "$2" "$C_RESET"; }
+
+human_size() {
+	local bytes="$1" i=0 value rem=0
+	local units=(B K M G T)
+	[[ "$bytes" =~ ^[0-9]+$ ]] || { REPLY="0B"; return 0; }
+	value="$bytes"
+	while [ "$value" -ge 1024 ] && [ "$i" -lt 4 ]; do
+		rem=$(((value % 1024) * 10 / 1024))
+		value=$((value / 1024))
+		i=$((i + 1))
+	done
+	if [ "$i" -eq 0 ]; then REPLY="${value}B"; else REPLY="${value}.${rem}${units[$i]}"; fi
+}
+hs() { human_size "$1"; printf '%s' "$REPLY"; }   # for use inside printf arguments
+
+short_path() {
+	case "$1" in
+		"$HOME") printf '~' ;;
+		"$HOME"/*) printf '%s' "~${1#"$HOME"}" ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+banner() {
+	local g=(27 33 39 45 51 87 123)
+	local r1=("█  ▄▀" "█    " "█▀▀▀▀" "█▀▀▀▀" "█▄  █" "█▀▀▀▀" "▀▄ ▄▀")
+	local r2=("█▀▄  " "█    " "█▀▀▀ " "█▀▀▀ " "█ ▀▄█" "█▀▀▀ " "  █  ")
+	local r3=("█  ▀▄" "█▄▄▄▄" "█▄▄▄▄" "█▄▄▄▄" "█   █" "█▄▄▄▄" "▄▀ ▀▄")
+	local l1="" l2="" l3="" c i
+	for i in "${!r1[@]}"; do
+		c="$(fg256 "${g[i]}")"
+		l1+="${c}${r1[i]}  "; l2+="${c}${r2[i]}  "; l3+="${c}${r3[i]}  "
+	done
+	echo
+	printf "  %s\n" "${C_BOLD}${l1}${C_RESET}"
+	printf "  %s\n" "${C_BOLD}${l2}${C_RESET}"
+	printf "  %s\n" "${C_BOLD}${l3}${C_RESET}"
+	echo
+	printf "  %s%sWipe away the clutter%s  %s·  safe disk cleanup · v%s%s\n" \
+		"$C_BOLD" "$C_ACCENT" "$C_RESET" "$C_MUTED" "$KLEENEX_VERSION" "$C_RESET"
+	printf "  %sMade by Bilal Rouane · 42 intra: brouane%s\n" "$C_MUTED" "$C_RESET"
+	rule
+}
+
+confirm() {
+	# confirm "question"  -> 0 = yes. Never prompts when there is no terminal.
+	local answer
+	[ "$AUTO_YES" -eq 1 ] && return 0
+	if [ "$INTERACTIVE" -ne 1 ]; then
+		ui_warn "No terminal to ask \"$1\" — treating as NO (use --yes to pre-approve)."
+		return 1
+	fi
+	printf "    %s?%s %s%s%s %s[y/N]%s " "$C_WARN" "$C_RESET" "$C_BOLD" "$1" "$C_RESET" "$C_MUTED" "$C_RESET"
+	read -r answer || return 1
+	case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+norm_path() {
+	# Collapse // and strip trailing / (lexical only). Result in REPLY.
+	local p="$1"
+	while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done
+	[ "$p" != "/" ] && p="${p%/}"
+	REPLY="$p"
+}
+
+xdg_dir() {
+	# xdg_dir VALUE DEFAULT -> VALUE if it is an absolute path, else DEFAULT
+	case "$1" in /*) REPLY="$1" ;; *) REPLY="$2" ;; esac
+}
+
+###############################################################################
+# ENVIRONMENT
+###############################################################################
+
+HOME_REAL="" TMP_DIR="" TMP_REAL="" XDG_CONFIG="" XDG_CACHE="" XDG_DATA=""
+declare -a PROT_PATH=() PROT_WHY=()
+declare -A PROT_STATIC=() PROT_TREE=()
+
+cleanup() {
+	[ -n "$ERRLOG" ] && [ -n "$CMD_RM" ] && "$CMD_RM" -f -- "$ERRLOG"
+	return 0
+}
+
+protect_static() { PROT_STATIC["$1"]=1; PROT_PATH+=("$1"); PROT_WHY+=("$2"); }
+protect_app()    { PROT_PATH+=("$1"); PROT_WHY+=("$2"); }                    # the path itself and its parents
+protect_tree()   { PROT_TREE["$1"]=1; PROT_PATH+=("$1"); PROT_WHY+=("$2"); }  # ... plus everything inside it
+
+init_env() {
+	[ "${EUID:-1}" -ne 0 ] || die 2 "Refusing to run as root (it would clean root's home, not yours). Run as your normal user."
+	[ -n "${HOME:-}" ] && [ -d "$HOME" ] || die 2 "HOME is not set or is not a directory."
+	case "$HOME" in /) die 2 "HOME is '/': refusing to run." ;; /*) ;; *) die 2 "HOME is not an absolute path." ;; esac
+	HOME="${HOME%/}"
+	[ -O "$HOME" ] || die 2 "HOME ($HOME) is not owned by you: refusing to run."
+	HOME_REAL="$(cd -P -- "$HOME" && pwd -P)" || die 2 "Cannot resolve HOME."
+
+	xdg_dir "${XDG_CONFIG_HOME:-}" "$HOME/.config"; XDG_CONFIG="${REPLY%/}"
+	xdg_dir "${XDG_CACHE_HOME:-}" "$HOME/.cache";   XDG_CACHE="${REPLY%/}"
+	xdg_dir "${XDG_DATA_HOME:-}" "$HOME/.local/share"; XDG_DATA="${REPLY%/}"
+
+	TMP_DIR="${KLEENEX_TMP_DIR:-/tmp}"
+	TMP_REAL="$(cd -P -- "$TMP_DIR" 2>/dev/null && pwd -P)" || TMP_REAL=""
+
+	ERRLOG="$("$CMD_MKTEMP" -t kleenex.XXXXXX)" || die 2 "Cannot create a temporary log file."
+	trap cleanup EXIT
+
+	if [ -t 0 ] || [ "${KLEENEX_ASSUME_TTY:-}" = 1 ]; then INTERACTIVE=1; fi
+
+	# Directories that are never deleted by anything (exact paths).
+	local d
+	protect_static "$HOME" "your home directory"
+	for d in .config .cache .local .local/share .var .var/app snap .mozilla .ssh .gnupg .docker \
+		Documents Desktop Downloads Pictures Music Videos Public Templates; do
+		protect_static "$HOME/$d" "standard user directory ($d)"
+	done
+	protect_static "$XDG_CONFIG" "XDG config directory"
+	protect_static "$XDG_CACHE" "XDG cache directory"
+	protect_static "$XDG_DATA" "XDG data directory"
+	protect_static "$XDG_DATA/Trash" "Trash root (only its contents may be emptied)"
+	for d in Documents Pictures Music Videos Public Templates Downloads .ssh .gnupg; do
+		protect_tree "$HOME/$d" "your personal files ($d): never touched"
+	done
+	protect_tree "$XDG_DATA/uv" "uv-managed Python installs & tools (not a cache)"
+	protect_tree "$XDG_DATA/flatpak" "Flatpak user installation"
+	protect_app "$HOME/.nvm" "Node version manager"
+	protect_tree "$HOME/.nvm/versions" "Node versions installed by nvm"
+	protect_app "$HOME/.pyenv" "pyenv"
+	protect_tree "$HOME/.pyenv/versions" "Python versions installed by pyenv"
+}
+
+report_scan_warnings() {
+	local n=0 line
+	[ -s "$ERRLOG" ] || return 0
+	while IFS= read -r line; do n=$((n + 1)); done < "$ERRLOG"
+	if [ "$VERBOSE" -eq 1 ]; then
+		heading "Scan warnings"
+		while IFS= read -r line; do printf "    %s%s%s\n" "$C_MUTED" "$line" "$C_RESET"; done < "$ERRLOG"
+	else
+		ui_warn "$n read warning(s) while scanning (unreadable paths are skipped). Re-run with --verbose to see them."
+	fi
+}
+
+###############################################################################
+# GUARD — second line of defence. Every target must pass this at planning time
+# AND again right before deletion, whatever produced it.
+###############################################################################
+
+is_denied_basename() {
+	case "$1" in
+		"Login Data"*|Cookies*|History*|Bookmarks*|Preferences|"Secure Preferences"|"Web Data"*|"Local State"|\
+		Favicons*|"Top Sites"*|"Visited Links"|"Affiliation Database"*|Shortcuts*|"Current Session"|"Current Tabs"|\
+		"Last Session"|"Last Tabs"|places.sqlite*|cookies.sqlite*|key4.db|logins.json|sessionstore*|prefs.js|\
+		extensions.json|settings.json|keybindings.json|snippets|*.ldb|*.sst|LOCK|LOG|LOG.old|CURRENT|MANIFEST-*|\
+		*.sqlite|*.sqlite-*|*.db|*.db-*|SingletonLock|SingletonSocket|SingletonCookie|lockfile|.parentlock|\
+		krb5cc*|*.sock|*.lock|*.pid|*.kdbx|id_rsa*|id_ed25519*|*.pem|*.key|credentials*|token*|\
+		prismlauncher.cfg|accounts.json|pyvenv.cfg|"Service Worker"|"Extension Cookies"*)
+			return 0 ;;
+	esac
+	return 1
+}
+
+is_denied_component() {
+	# Directory names that hold real user/extension/site data wherever they appear.
+	case "$1" in
+		"Local Extension Settings"|"Extension State"|Extensions|"Extension Scripts"|"Extension Rules"|\
+		"Managed Extension Settings"|"Sync Extension Settings"|IndexedDB|"Local Storage"|"Session Storage"|\
+		Sessions|"File System"|databases|ServiceWorkerDatabase|workspaceStorage|globalStorage|Backups|User|\
+		Network|"Sync Data"|"Shared Storage"|Storage|storage|extensions|instances|saves|mods|resourcepacks|\
+		worlds|.venv|venv|.obsidian|.git|.ssh|.gnupg)
+			return 0 ;;
+	esac
+	return 1
+}
+
+guard_target() {
+	# guard_target CATEGORY KIND PATH   -> 0 = allowed; 1 = refused (GUARD_REASON)
+	local cat="$1" path="$3" base parent canon rel depth stripped i root comp
+	local -a comps=()
+	GUARD_REASON=""
+	case "$path" in /*) ;; *) GUARD_REASON="not an absolute path"; return 1 ;; esac
+	case "$path/" in */../*|*/./*) GUARD_REASON="contains '.' or '..' segments"; return 1 ;; esac
+	case "$path" in *$'\n'*) GUARD_REASON="path contains a newline"; return 1 ;; esac
+	base="${path##*/}"
+	parent="${path%/*}"
+	[ -n "$parent" ] || parent="/"
+	# stderr is hidden on purpose: a failing cd is reported through GUARD_REASON.
+	canon="$(cd -P -- "$parent" 2>/dev/null && pwd -P)" || { GUARD_REASON="parent directory cannot be resolved"; return 1; }
+
+	if [ "$cat" = tmp ]; then
+		if [ -z "$TMP_REAL" ] || [ "$canon" != "$TMP_REAL" ]; then
+			GUARD_REASON="not directly inside the temp directory"; return 1
+		fi
+	else
+		case "$canon/" in "$HOME_REAL"/*) ;; *) GUARD_REASON="resolves outside your home directory"; return 1 ;; esac
+		rel="${canon#"$HOME_REAL"}/$base"
+		rel="${rel#/}"
+		stripped="${rel//[^\/]/}"
+		depth=$((${#stripped} + 1))
+		if [ "$depth" -lt 2 ]; then
+			case "$base" in
+				.zcompdump*) ;;
+				.zen|.vscode) [ "$cat" = wipe ] || { GUARD_REASON="top-level directory of your home"; return 1; } ;;
+				*) GUARD_REASON="top-level entry of your home directory"; return 1 ;;
+			esac
+		fi
+		if [ -n "${PROT_STATIC["$path"]:-}" ] && [ "$cat" != "trash" ]; then
+			GUARD_REASON="protected directory"; return 1
+		fi
+	fi
+	[ "$cat" = wipe ] && return 0
+
+	# Never remove (or remove something that contains) a registered protected root:
+	# config roots, profiles, extension dirs, Flatpak data dirs, uv data, ...
+	for i in "${!PROT_PATH[@]}"; do
+		root="${PROT_PATH[i]}"
+		if [ "$root" = "$path" ] || [[ "$root/" == "$path/"* ]]; then
+			GUARD_REASON="${PROT_WHY[i]}"; return 1
+		fi
+		if [ -n "${PROT_TREE["$root"]:-}" ] && [[ "$path/" == "$root/"* ]]; then
+			GUARD_REASON="inside: ${PROT_WHY[i]}"; return 1
+		fi
+	done
+
+	[ "$cat" = trash ] && return 0
+	if is_denied_basename "$base"; then GUARD_REASON="protected file name ($base)"; return 1; fi
+	case "$cat" in python|tmp) return 0 ;; esac
+	IFS=/ read -r -a comps <<< "${path#"$HOME"/}"
+	for comp in "${comps[@]}"; do
+		if is_denied_component "$comp"; then GUARD_REASON="inside protected data directory ($comp)"; return 1; fi
+	done
+	return 0
+}
+
+###############################################################################
+# PLAN MODEL
+###############################################################################
+# One row per candidate: category, app, tier (safe|extra|trash|wipe), kind
+# (rm = remove the path; contents = empty the directory, keep it), reason.
+# State: plan | skip | empty (+ P_NOTE explaining a skip).
+
+declare -a P_PATH=() P_CAT=() P_APP=() P_TIER=() P_KIND=() P_WHY=() P_STATE=() P_NOTE=() P_SIZE=() P_FREED=() P_RESULT=()
+declare -A CAND_SEEN=() LIVE_IDX=()
+
+plan_add() {
+	# plan_add CATEGORY APP TIER KIND REASON PATH
+	local path
+	norm_path "$6"; path="$REPLY"
+	[ -n "$path" ] || return 1
+	[ -z "${CAND_SEEN["$path"]:-}" ] || return 1
+	[ -e "$path" ] || [ -L "$path" ] || return 1
+	CAND_SEEN["$path"]=1
+	P_PATH+=("$path"); P_CAT+=("$1"); P_APP+=("$2"); P_TIER+=("$3"); P_KIND+=("$4"); P_WHY+=("$5")
+	P_STATE+=("pending"); P_NOTE+=(""); P_SIZE+=(0); P_FREED+=(0); P_RESULT+=("")
+	return 0
+}
+
+dir_is_empty() {
+	local -a arr=()
+	shopt -s dotglob
+	arr=("$1"/*)
+	shopt -u dotglob
+	[ "${#arr[@]}" -eq 0 ]
+}
+
+count_children() {
+	local -a arr=()
+	shopt -s dotglob
+	arr=("$1"/*)
+	shopt -u dotglob
+	REPLY="${#arr[@]}"
+}
+
+size_of() {
+	# Disk usage in bytes (blocks actually used), staying on one filesystem. Result in REPLY.
+	local out
+	# du reports unreadable sub-paths on stderr (kept in ERRLOG); the readable part is still counted.
+	out="$("$CMD_DU" -sB1 -x -- "$1" 2>>"$ERRLOG")"
+	out="${out%%$'\t'*}"
+	[[ "$out" =~ ^[0-9]+$ ]] || out=0
+	REPLY="$out"
+}
+
+plan_finalize() {
+	local i path p
+	LIVE_IDX=()
+	for i in "${!P_PATH[@]}"; do
+		path="${P_PATH[i]}"
+		if [ -L "$path" ]; then P_STATE[i]="skip"; P_NOTE[i]="symlink: never followed or removed"; continue; fi
+		if ! guard_target "${P_CAT[i]}" "${P_KIND[i]}" "$path"; then
+			P_STATE[i]="skip"; P_NOTE[i]="protected: $GUARD_REASON"; continue
+		fi
+		if [ "${P_KIND[i]}" = contents ] || [ -d "$path" ]; then
+			if dir_is_empty "$path"; then P_STATE[i]="empty"; continue; fi
+		fi
+		P_STATE[i]="plan"
+		LIVE_IDX["$path"]="$i"
+	done
+	# Overlaps: a target inside another live target is covered by it (counted once).
+	for i in "${!P_PATH[@]}"; do
+		[ "${P_STATE[i]}" = plan ] || continue
+		p="${P_PATH[i]%/*}"
+		while [ -n "$p" ]; do
+			if [ -n "${LIVE_IDX["$p"]:-}" ] && [ "${P_STATE[${LIVE_IDX["$p"]}]}" = plan ]; then
+				P_STATE[i]="skip"; P_NOTE[i]="covered by $p"; break
+			fi
+			p="${p%/*}"
+		done
+	done
+	for i in "${!P_PATH[@]}"; do
+		if [ "${P_STATE[i]}" = plan ]; then
+			size_of "${P_PATH[i]}"; P_SIZE[i]="$REPLY"
+			if [ "${P_SIZE[i]}" -eq 0 ]; then P_STATE[i]="empty"; fi
+		fi
+	done
+}
+
+###############################################################################
+# RUNNING-APP DETECTION (reads /proc directly: no external commands)
+###############################################################################
+
+declare -A APP_PROCS=(
+	[chrome]="chrome" [brave]="brave" [vscode]="code" [firefox]="firefox firefox-bin"
+	[discord]="Discord discord" [spotify]="spotify" [zen]="zen zen-bin"
+	[obsidian]="obsidian" [prism]="prismlauncher"
+)
+declare -A RUNNING_CACHE=()
+
+app_running() {
+	local app="$1" f comm n
+	[ -n "${RUNNING_CACHE[$app]:-}" ] && { [ "${RUNNING_CACHE[$app]}" = 1 ]; return; }
+	RUNNING_CACHE[$app]=0
+	for f in /proc/[0-9]*/comm; do
+		[ -O "${f%/comm}" ] || continue
+		# A process can exit between the glob and the read; that race is harmless.
+		read -r comm < "$f" 2>/dev/null || continue
+		for n in ${APP_PROCS[$app]:-}; do
+			if [ "$comm" = "$n" ]; then RUNNING_CACHE[$app]=1; return 0; fi
+		done
+	done
+	return 1
+}
+
+###############################################################################
+# APPLICATION DISCOVERY
+###############################################################################
+# Three separate questions per app:
+#   1. Is it installed, and how?      (dpkg / executable / Flatpak / Snap / AppImage)
+#   2. Where is its data?             (layout of THAT install method)
+#   3. Which sub-paths are disposable? (see the planners)
+# One INST_* record is created per (app, install method) that has evidence of
+# an install OR existing data.
+
+APP_ORDER=(chrome brave vscode firefox discord spotify zen obsidian prism)
+declare -A APP_LABEL=(
+	[chrome]="Google Chrome" [brave]="Brave" [vscode]="VS Code" [firefox]="Firefox"
+	[discord]="Discord" [spotify]="Spotify" [zen]="Zen Browser" [obsidian]="Obsidian" [prism]="Prism Launcher"
+)
+declare -A APP_DEB=(
+	[chrome]="google-chrome-stable google-chrome-beta google-chrome-unstable" [brave]="brave-browser"
+	[vscode]="code code-insiders" [firefox]="firefox" [discord]="discord" [spotify]="spotify-client"
+	[zen]="" [obsidian]="obsidian" [prism]="prismlauncher"
+)
+declare -A APP_EXES=(
+	[chrome]="google-chrome google-chrome-stable" [brave]="brave-browser brave" [vscode]="code"
+	[firefox]="firefox" [discord]="discord Discord" [spotify]="spotify" [zen]="zen zen-browser"
+	[obsidian]="obsidian" [prism]="prismlauncher PrismLauncher"
+)
+declare -A APP_FLATPAK_ID=(
+	[chrome]="com.google.Chrome" [brave]="com.brave.Browser" [vscode]="com.visualstudio.code"
+	[firefox]="org.mozilla.firefox" [discord]="com.discordapp.Discord" [spotify]="com.spotify.Client"
+	[zen]="app.zen_browser.zen" [obsidian]="md.obsidian.Obsidian" [prism]="org.prismlauncher.PrismLauncher"
+)
+declare -A APP_SNAP_NAME=(
+	[brave]="brave" [vscode]="code" [firefox]="firefox" [discord]="discord" [spotify]="spotify" [obsidian]="obsidian"
+)
+declare -A APP_SNAP_CLASSIC=( [vscode]=1 )     # classic snaps use the real $HOME
+# Sub-path (relative to the config root; data root for Prism) holding the app's data.
+declare -A APP_SUBDIR=(
+	[chrome]="google-chrome" [brave]="BraveSoftware/Brave-Browser" [vscode]="Code" [discord]="discord"
+	[spotify]="spotify" [obsidian]="obsidian" [prism]="PrismLauncher"
+)
+
+# Install records (parallel arrays)
+declare -a INST_APP=() INST_METHOD=() INST_EXE=() INST_CFG=() INST_CACHE=() INST_EXT=() INST_HOME=() INST_STATE=() INST_NOTE=()
+declare -a NOT_DETECTED=()
+declare -A FLATPAK_INST=()
+FLATPAK_SYSTEM_DIR="${KLEENEX_FLATPAK_SYSTEM_DIR:-/var/lib/flatpak}"
+SNAP_DIRS="${KLEENEX_SNAP_DIRS:-/snap:/var/lib/snapd/snap}"
+
+load_flatpak_inventory() {
+	# Ask Flatpak itself (user AND system installations) when it is available.
+	local id inst
+	[ -n "$CMD_FLATPAK" ] || return 0
+	while IFS=$'\t' read -r id inst; do
+		[ -n "$id" ] && FLATPAK_INST["$id"]="${inst:-unknown}"
+	done < <("$CMD_FLATPAK" list --app --columns=application,installation 2>>"$ERRLOG")
+}
+
+flatpak_installation() {
+	# REPLY = system | user | <other installation name> | "" (not installed)
+	local id="$1"
+	REPLY=""
+	if [ -n "${FLATPAK_INST["$id"]:-}" ]; then REPLY="${FLATPAK_INST["$id"]}"; return 0; fi
+	if [ -d "$FLATPAK_SYSTEM_DIR/app/$id" ]; then REPLY="system"; return 0; fi
+	if [ -d "$XDG_DATA/flatpak/app/$id" ]; then REPLY="user"; return 0; fi
+	return 1
+}
+
+snap_installed() {
+	local name="$1" d
+	local -a dirs=()
+	IFS=: read -r -a dirs <<< "$SNAP_DIRS"
+	for d in "${dirs[@]}"; do
+		[ -d "$d/$name" ] && return 0
+	done
+	return 1
+}
+
+deb_installed() {
+	# dpkg-query exits non-zero for unknown packages; that is the normal "no" answer.
+	local status
+	[ -n "$CMD_DPKG_QUERY" ] || return 1
+	status="$("$CMD_DPKG_QUERY" -W -f='${db:Status-Abbrev}' -- "$1" 2>/dev/null)" || return 1
+	[[ "$status" == ii* ]]
+}
+
+app_exe() {
+	# REPLY = path of the app's executable (not a Snap wrapper), if any
+	local app="$1" name p
+	for name in ${APP_EXES[$app]:-}; do
+		if p="$(find_cmd "$name" "$EXTRA_BIN_DIRS")"; then
+			case "$p" in /snap/*) continue ;; esac
+			REPLY="$p"; return 0
+		fi
+	done
+	REPLY=""; return 1
+}
+
+find_appimage() {
+	# REPLY = first AppImage whose file name mentions the app (common folders, depth 1)
+	local app="$1" d f
+	local -a pats=()
+	REPLY=""
+	shopt -s nocaseglob
+	for d in "$HOME" "$HOME/Applications" "$HOME/AppImages" "$HOME/appimages" "$HOME/.local/bin" "$HOME/bin" \
+		"$HOME/Desktop" "$HOME/Downloads" "$HOME/Apps" /opt; do
+		[ -d "$d" ] || continue
+		pats=("$d"/*"$app"*.AppImage)
+		for f in "${pats[@]}"; do
+			if [ -f "$f" ]; then REPLY="$f"; shopt -u nocaseglob; return 0; fi
+		done
+	done
+	shopt -u nocaseglob
+	return 1
+}
+
+set_layout() {
+	# set_layout METHOD APP -> L_HOME L_CFG L_CACHE L_DATA for that install method
+	local method="$1" app="$2" id="${APP_FLATPAK_ID[$2]:-}" snap="${APP_SNAP_NAME[$2]:-}" base
+	case "$method" in
+		flatpak)
+			base="$HOME/.var/app/$id"
+			L_HOME="$base"; L_CFG="$base/config"; L_CACHE="$base/cache"; L_DATA="$base/data" ;;
+		snap)
+			base="$HOME/snap/$snap/current"
+			L_HOME="$HOME/snap/$snap/common"; L_CFG="$base/.config"; L_CACHE="$base/.cache"; L_DATA="$base/.local/share"
+			[ "$app" = firefox ] && L_CACHE="$HOME/snap/$snap/common/.cache" ;;
+		*)
+			L_HOME="$HOME"; L_CFG="$XDG_CONFIG"; L_CACHE="$XDG_CACHE"; L_DATA="$XDG_DATA" ;;
+	esac
+}
+
+gecko_profiles() {
+	# gecko_profiles ROOT -> GECKO_PROFILES = profile directories listed in ROOT/profiles.ini
+	# that really exist. Nothing is guessed when profiles.ini is absent.
+	local root="$1" ini line path="" rel=1 in_profile=0 d seen=" "
+	GECKO_PROFILES=()
+	ini="$root/profiles.ini"
+	[ -f "$ini" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		line="${line%$'\r'}"
+		case "$line" in
+			"["*)
+				if [ "$in_profile" -eq 1 ] && [ -n "$path" ]; then
+					if [ "$rel" = 1 ]; then d="$root/$path"; else d="$path"; fi
+					if [ -d "$d" ] && [ ! -L "$d" ] && [[ "$seen" != *" $d "* ]]; then GECKO_PROFILES+=("$d"); seen+="$d "; fi
+				fi
+				path=""; rel=1
+				case "$line" in "[Profile"*) in_profile=1 ;; *) in_profile=0 ;; esac ;;
+			Path=*) path="${line#Path=}" ;;
+			IsRelative=*) rel="${line#IsRelative=}" ;;
+		esac
+	done < "$ini"
+	if [ "$in_profile" -eq 1 ] && [ -n "$path" ]; then
+		if [ "$rel" = 1 ]; then d="$root/$path"; else d="$path"; fi
+		if [ -d "$d" ] && [ ! -L "$d" ] && [[ "$seen" != *" $d "* ]]; then GECKO_PROFILES+=("$d"); fi
+	fi
+}
+
+add_install() {
+	# add_install APP METHOD EXE CFG CACHE EXT HOME STATE NOTE
+	INST_APP+=("$1"); INST_METHOD+=("$2"); INST_EXE+=("$3"); INST_CFG+=("$4"); INST_CACHE+=("$5")
+	INST_EXT+=("$6"); INST_HOME+=("$7"); INST_STATE+=("$8"); INST_NOTE+=("$9")
+}
+
+discover_app() {
+	local app="$1" pkg native_method="" native_exe="" ev_native=0 ev_fp="" ev_snap=0
+	local method cfg cache ext state note root exe have_data id prof
+	id="${APP_FLATPAK_ID[$app]}"
+
+	# --- evidence of each install method -------------------------------
+	for pkg in ${APP_DEB[$app]:-}; do
+		if deb_installed "$pkg"; then native_method="apt"; ev_native=1; break; fi
+	done
+	if app_exe "$app"; then
+		native_exe="$REPLY"; ev_native=1
+		if [ -z "$native_method" ]; then
+			case "$native_exe" in /usr/*|/opt/*) native_method="native" ;; *) native_method="manual" ;; esac
+		fi
+	elif [ "$ev_native" -eq 0 ] && find_appimage "$app"; then
+		native_exe="$REPLY"; ev_native=1; native_method="appimage"
+	fi
+	if flatpak_installation "$id"; then ev_fp="$REPLY"; fi
+	if [ -n "${APP_SNAP_NAME[$app]:-}" ] && snap_installed "${APP_SNAP_NAME[$app]}"; then ev_snap=1; fi
+
+	local found=0
+	for method in native flatpak snap; do
+		[ "$method" = snap ] && [ -n "${APP_SNAP_CLASSIC[$app]:-}" ] && continue   # classic snaps use native paths
+		case "$method" in
+			native) set_layout native "$app" ;;
+			flatpak) set_layout flatpak "$app" ;;
+			snap) [ -n "${APP_SNAP_NAME[$app]:-}" ] || continue; set_layout snap "$app" ;;
+		esac
+		cfg=""; cache=""; ext=""; state="ok"; note=""; have_data=0; exe=""
+		case "$app" in
+			firefox|zen)
+				local -a roots=()
+				if [ "$app" = firefox ]; then roots=("$L_HOME/.mozilla/firefox" "$L_CFG/mozilla/firefox")
+				else roots=("$L_HOME/.zen" "$L_CFG/zen"); fi
+				for root in "${roots[@]}"; do
+					[ -d "$root" ] && have_data=1
+					gecko_profiles "$root"
+					if [ "${#GECKO_PROFILES[@]}" -gt 0 ]; then cfg="$root"; break; fi
+				done
+				if [ "$app" = firefox ]; then cache="$L_CACHE/mozilla/firefox"; else cache="$L_CACHE/zen"; fi
+				[ -n "$cfg" ] || { have_data=0; [ -d "$cache" ] && have_data=1; }
+				if [ -z "$cfg" ]; then
+					state="no-profile"; note="installed, but no profile could be confirmed (no usable profiles.ini under ${roots[*]})"
+				fi ;;
+			prism)
+				cfg="$L_DATA/${APP_SUBDIR[$app]}"; cache="$cfg/cache"; [ -d "$cfg" ] && have_data=1 ;;
+			*)
+				cfg="$L_CFG/${APP_SUBDIR[$app]}"; cache="$L_CACHE/${APP_SUBDIR[$app]}"
+				[ -d "$cfg" ] && have_data=1
+				[ "$have_data" -eq 0 ] && [ -d "$cache" ] && have_data=1 ;;
+		esac
+		if [ "$app" = vscode ]; then
+			case "$method" in flatpak) ext="$L_DATA/vscode" ;; *) ext="$HOME/.vscode" ;; esac
+		fi
+
+		case "$method" in
+			native)
+				[ "$ev_native" -eq 1 ] || [ "$have_data" -eq 1 ] || continue
+				exe="$native_exe"
+				if [ "$ev_native" -eq 1 ]; then method="$native_method"; else method="data-only"; note="${note:+$note; }no installation found, only leftover data"; fi ;;
+			flatpak)
+				[ -n "$ev_fp" ] || [ "$have_data" -eq 1 ] || continue
+				if [ -n "$ev_fp" ]; then method="flatpak ($ev_fp)"; exe="flatpak run $id"; else method="flatpak data-only"; fi
+				if [ "$have_data" -eq 0 ]; then
+					note="installed, but no user data dir yet ($HOME/.var/app/$id missing: never launched by this user, or data lives elsewhere)"
+				fi ;;
+			snap)
+				[ "$ev_snap" -eq 1 ] || [ "$have_data" -eq 1 ] || continue
+				method="snap"; exe="snap: ${APP_SNAP_NAME[$app]}" ;;
+		esac
+		[ "$have_data" -eq 0 ] && [ "$state" = ok ] && state="no-data"
+		add_install "$app" "$method" "$exe" "$cfg" "$cache" "$ext" "$L_HOME" "$state" "$note"
+		found=1
+		# --- register what must never be deleted by a cleanup ---------
+		[ -n "$cfg" ] && protect_app "$cfg" "${APP_LABEL[$app]} profile/config root"
+		[ -n "$ext" ] && protect_tree "$ext" "${APP_LABEL[$app]} extensions"
+		[ "$method" != "${method#flatpak}" ] && protect_app "$L_HOME" "${APP_LABEL[$app]} Flatpak data directory"
+		[ "$app" = spotify ] && protect_tree "$cache/Storage" "Spotify offline music"
+		[ "$app" = prism ] && { protect_tree "$cfg/instances" "Prism instances (worlds, mods)"; protect_app "$cfg/accounts.json" "Prism accounts"; }
+		# Every profile directory is itself protected (only caches INSIDE it may ever be planned).
+		case "$app" in
+			chrome|brave) [ -n "$cfg" ] && chromium_profiles "$cfg"
+				for prof in "${CHROMIUM_PROFILES[@]}"; do protect_app "$prof" "${APP_LABEL[$app]} profile \"${prof##*/}\""; done ;;
+			firefox|zen) if [ -n "$cfg" ]; then
+				gecko_profiles "$cfg"
+				for prof in "${GECKO_PROFILES[@]}"; do protect_app "$prof" "${APP_LABEL[$app]} profile \"${prof##*/}\""; done
+				fi ;;
+		esac
+	done
+	[ "$found" -eq 1 ] || NOT_DETECTED+=("$app")
+}
+
+discover_apps() {
+	local app
+	load_flatpak_inventory
+	for app in "${APP_ORDER[@]}"; do discover_app "$app"; done
+}
+
+chromium_profiles() {
+	# CHROMIUM_PROFILES = sub-directories of ROOT that contain a Preferences file
+	# (Default, Profile N, System Profile, and any future profile name).
+	local d
+	CHROMIUM_PROFILES=()
+	for d in "$1"/*/; do
+		d="${d%/}"
+		[ -L "$d" ] && continue
+		[ -f "$d/Preferences" ] && CHROMIUM_PROFILES+=("$d")
+	done
+}
+
+subdirs_of() {
+	# SUBDIRS = every real sub-directory of $1
+	local d
+	SUBDIRS=()
+	for d in "$1"/*/; do d="${d%/}"; [ -L "$d" ] || SUBDIRS+=("$d"); done
+}
+
+###############################################################################
+# PLANNERS — the allow-list. Only the named paths below can ever be planned.
+###############################################################################
+
+declare -A WHY=(
+	[Cache]="HTTP/disk cache — rebuilt automatically"
+	["Code Cache"]="compiled JavaScript cache — rebuilt automatically"
+	[GPUCache]="GPU driver/shader cache — rebuilt automatically"
+	[DawnWebGPUCache]="WebGPU shader cache — rebuilt automatically"
+	[DawnGraphiteCache]="Graphite shader cache — rebuilt automatically"
+	["Media Cache"]="media disk cache — rebuilt automatically"
+	[ShaderCache]="shader cache — rebuilt automatically"
+	[GrShaderCache]="Skia shader cache — rebuilt automatically"
+	[GraphiteDawnCache]="Graphite shader cache — rebuilt automatically"
+	[component_crx_cache]="downloaded component-installer cache"
+	[BrowserMetrics]="scratch usage-metrics files"
+	[BrowserMetrics-spare.pma]="scratch usage-metrics file"
+	["Crash Reports"]="crash dumps (already uploaded or disposable)"
+	[CachedData]="VS Code compiled-code cache — rebuilt automatically"
+	[CachedProfilesData]="VS Code cached profile data — rebuilt automatically"
+	[CachedExtensionVSIXs]="downloaded extension packages (extensions stay installed)"
+	[logs]="log files (rotated and recreated)"
+	["Crashpad/completed"]="completed crash reports"
+	["Crashpad/pending"]="pending crash reports"
+	["Service Worker/CacheStorage"]="site-managed offline cache: may reset offline web apps"
+	["Service Worker/ScriptCache"]="service-worker script cache: re-fetched on demand"
+	[blob_storage]="temporary site blobs (Chromium also clears them on start)"
+	["Application Cache"]="legacy AppCache: site-managed offline data"
+	["Shared Dictionary/cache"]="compression-dictionary cache — rebuilt automatically"
+	[optimization_guide_model_store]="downloaded ML models: re-downloaded when needed"
+	[OnDeviceHeadSuggestModel]="downloaded suggestion model: re-downloaded when needed"
+	[segmentation_platform]="downloaded feature-segmentation data: re-downloaded"
+	[cache2]="Firefox HTTP cache — rebuilt automatically"
+	[startupCache]="startup cache — rebuilt automatically"
+	[shader-cache]="shader cache — rebuilt automatically"
+	[thumbnails]="page thumbnails — rebuilt automatically"
+	[OfflineCache]="legacy offline-app cache: site-managed"
+	[cache]="cache — rebuilt automatically"
+	[GPUPersistentCache]="GPU persistent shader cache — rebuilt automatically"
+	[WasmTtsEngine]="downloaded text-to-speech engine: re-downloaded when needed"
+	[chatDictationRuntime]="downloaded dictation/speech runtime: re-downloaded when used"
+	[assets]="Minecraft assets (sounds, textures): re-downloaded at next launch"
+	[libraries]="Minecraft libraries: re-downloaded at next launch"
+	[java]="Java runtimes downloaded by Prism: re-downloaded when needed"
+)
+WHY_SUFFIX=""
+
+add_named() {
+	# add_named CATEGORY APP TIER BASE name...   (names may contain a sub-path)
+	local cat="$1" app="$2" tier="$3" base="$4" n
+	shift 4
+	for n in "$@"; do
+		REPLY="${WHY["$n"]:-disposable cache}"
+		plan_add "$cat" "$app" "$tier" rm "$REPLY$WHY_SUFFIX" "$base/$n"
+	done
+}
+
+plan_chromium_profile() {
+	# plan_chromium_profile APP PROFILE_DIR
+	WHY_SUFFIX=" · profile \"${2##*/}\""
+	add_named "$1" "$1" safe "$2" Cache "Code Cache" GPUCache DawnWebGPUCache DawnGraphiteCache "Media Cache" "Shared Dictionary/cache"
+	# CacheStorage/blob_storage/AppCache hold site- and app-managed data: tier "extra".
+	# The "Service Worker" folder itself is NEVER targeted: ServiceWorkerDatabase
+	# there registers every service worker, including each extension's MV3 worker.
+	add_named "$1" "$1" extra "$2" "Service Worker/CacheStorage" "Service Worker/ScriptCache" \
+		blob_storage "Application Cache"
+	WHY_SUFFIX=""
+}
+
+plan_chromium() {
+	# Chrome and Brave. Profiles are discovered, never assumed (Default, Profile N, ...).
+	local app="$1" i root prof
+	for i in "${!INST_APP[@]}"; do
+		[ "${INST_APP[i]}" = "$app" ] && [ "${INST_STATE[i]}" = ok ] || continue
+		for root in "${INST_CFG[i]}" "${INST_CACHE[i]}"; do
+			[ -n "$root" ] && [ -d "$root" ] || continue
+			add_named "$app" "$app" safe "$root" ShaderCache GrShaderCache GraphiteDawnCache \
+				component_crx_cache BrowserMetrics BrowserMetrics-spare.pma "Crash Reports" GPUPersistentCache
+			# NOT targeted on purpose: extensions_crx_cache (extension install bookkeeping),
+			# Safe Browsing (protection data), Local State, anything under Extensions/.
+			add_named "$app" "$app" extra "$root" optimization_guide_model_store \
+				OnDeviceHeadSuggestModel segmentation_platform WasmTtsEngine
+		done
+		chromium_profiles "${INST_CFG[i]}"
+		for prof in "${CHROMIUM_PROFILES[@]}"; do plan_chromium_profile "$app" "$prof"; done
+		if [ -d "${INST_CACHE[i]}" ]; then
+			subdirs_of "${INST_CACHE[i]}"
+			for prof in "${SUBDIRS[@]}"; do plan_chromium_profile "$app" "$prof"; done
+		fi
+	done
+}
+
+plan_gecko() {
+	# Firefox and Zen. Profiles come from profiles.ini only; storage/ is never touched.
+	local app="$1" i prof name cdir
+	local -a profs=()
+	for i in "${!INST_APP[@]}"; do
+		[ "${INST_APP[i]}" = "$app" ] && [ "${INST_STATE[i]}" = ok ] && [ -n "${INST_CFG[i]}" ] || continue
+		gecko_profiles "${INST_CFG[i]}"
+		profs=("${GECKO_PROFILES[@]}")
+		for prof in "${profs[@]}"; do
+			name="${prof##*/}"
+			cdir="${INST_CACHE[i]}/$name"
+			WHY_SUFFIX=" · profile \"$name\""
+			add_named "$app" "$app" safe "$prof" cache2 startupCache shader-cache thumbnails
+			add_named "$app" "$app" safe "$cdir" cache2 startupCache shader-cache thumbnails
+			add_named "$app" "$app" extra "$prof" OfflineCache
+			add_named "$app" "$app" extra "$cdir" OfflineCache
+			WHY_SUFFIX=""
+		done
+	done
+}
+
+plan_electron() {
+	# Discord, Spotify, Obsidian: Chromium-engine caches in the config root only.
+	local app="$1" i cfg
+	for i in "${!INST_APP[@]}"; do
+		[ "${INST_APP[i]}" = "$app" ] && [ "${INST_STATE[i]}" = ok ] || continue
+		cfg="${INST_CFG[i]}"
+		[ -d "$cfg" ] || continue
+		add_named "$app" "$app" safe "$cfg" Cache "Code Cache" GPUCache DawnWebGPUCache DawnGraphiteCache "Crash Reports"
+		[ "$app" = obsidian ] && add_named "$app" "$app" safe "$cfg" "Shared Dictionary/cache"
+		add_named "$app" "$app" extra "$cfg" "Service Worker/CacheStorage" "Service Worker/ScriptCache" blob_storage
+	done
+}
+
+plan_vscode() {
+	# Only disposable caches/logs. NOT touched: User/ (settings, keybindings, snippets,
+	# History, workspaceStorage, globalStorage), Backups, Local Storage, extensions dir.
+	local i cfg
+	for i in "${!INST_APP[@]}"; do
+		[ "${INST_APP[i]}" = vscode ] && [ "${INST_STATE[i]}" = ok ] || continue
+		cfg="${INST_CFG[i]}"
+		[ -d "$cfg" ] || continue
+		add_named vscode vscode safe "$cfg" Cache CachedData CachedProfilesData GPUCache logs \
+			"Code Cache" DawnWebGPUCache DawnGraphiteCache CachedExtensionVSIXs \
+			"Crashpad/completed" "Crashpad/pending"
+		add_named vscode vscode extra "$cfg" "Service Worker/CacheStorage" "Service Worker/ScriptCache" chatDictationRuntime
+	done
+}
+
+plan_prism() {
+	# Launcher logs and download cache only; instances, worlds, mods, accounts untouched.
+	local i
+	for i in "${!INST_APP[@]}"; do
+		[ "${INST_APP[i]}" = prism ] && [ "${INST_STATE[i]}" = ok ] || continue
+		add_named prism prism safe "${INST_CFG[i]}" logs cache
+		# Re-downloadable game files (not instances): tier "extra" because relaunching needs internet.
+		add_named prism prism extra "${INST_CFG[i]}" assets libraries java
+	done
+}
+
+plan_general() {
+	local f d n
+	# zsh rebuilds these on the next shell start
+	for f in "$HOME"/.zcompdump*; do
+		plan_add general "" safe rm "zsh completion cache — regenerated by compinit" "$f"
+	done
+	# Only these XDG cache entries, never "everything in ~/.cache".
+	for n in thumbnails mesa_shader_cache mesa_shader_cache_db fontconfig gstreamer-1.0 babl gegl-0.4 \
+		gnome-software "clipboard-history@alexsaveau.dev"; do
+		plan_add general "" safe rm "known disposable cache — rebuilt automatically" "$XDG_CACHE/$n"
+	done
+	for f in "$XDG_CACHE"/qtshadercache-*; do
+		plan_add general "" safe rm "Qt shader cache — rebuilt automatically" "$f"
+	done
+	plan_add general "" extra rm "GNOME search-index cache: rebuilt in the background (some CPU use)" "$XDG_CACHE/tracker3"
+	for f in "$XDG_CACHE"/event-sound-cache.tdb.*; do
+		plan_add general "" safe rm "sound-event cache — rebuilt automatically" "$f"
+	done
+	plan_add general "" safe rm "legacy thumbnail cache — rebuilt automatically" "$HOME/.thumbnails"
+	plan_add general "" safe rm "GNOME Extension Manager cache" "$HOME/.var/app/com.mattjakeman.ExtensionManager/cache"
+	# Desktop leftovers (the 42 onboarding files and macOS metadata)
+	for f in "$HOME"/Desktop/Piscine\ Rules\ *.mp4 "$HOME/Desktop/PLAY_ME.webloc"; do
+		plan_add general "" safe rm "42 onboarding leftover on the Desktop" "$f"
+	done
+	if [ -d "$HOME/Desktop" ]; then
+		while IFS= read -r -d '' d; do
+			plan_add general "" safe rm "macOS Finder metadata" "$d"
+		done < <("$CMD_FIND" "$HOME/Desktop" -maxdepth 3 -xdev -type f -name .DS_Store -print0 2>>"$ERRLOG")
+	fi
+	# NOTE: the old "~/.42*" wildcard, "everything in ~/.cache" and "every *.log under
+	# $HOME" rules were removed: they matched live state, not just disposable files.
+}
+
+in_virtualenv() {
+	# True if any parent directory (up to $HOME) is a Python virtual environment.
+	local p="${1%/*}"
+	while [ -n "$p" ] && [ "$p" != "$HOME" ]; do
+		[ -f "$p/pyvenv.cfg" ] && return 0
+		p="${p%/*}"
+	done
+	return 1
+}
+
+plan_python() {
+	local n d name
+	for n in pip mypy ruff uv yarn pytest jedi; do
+		plan_add python "" safe rm "$n cache — re-downloaded/rebuilt when needed" "$XDG_CACHE/$n"
+	done
+	plan_add python "" safe rm "pnpm cache — re-downloaded when needed" "$XDG_CACHE/pnpm"
+	plan_add python "" safe rm "virtualenv seed-wheel cache — rebuilt when creating venvs" "$XDG_DATA/virtualenv"
+	plan_add python "" safe rm "nvm download cache (installed Node versions are kept)" "$HOME/.nvm/.cache"
+	plan_add python "" safe rm "npm download cache — re-downloaded when needed" "$HOME/.npm/_cacache"
+	for d in "$HOME"/.gem/ruby/*/cache; do plan_add python "" safe rm "Ruby gem cache — re-downloaded when needed" "$d"; done
+	# Larger, slower-to-rebuild caches: tier "extra".
+	plan_add python "" extra rm "pnpm content store (hard-linked into projects; re-download needed)" "$XDG_DATA/pnpm/store"
+	plan_add python "" extra rm "downloaded crates (needed for offline Rust builds)" "$HOME/.cargo/registry/cache"
+	plan_add python "" extra rm "Hugging Face downloads (models/datasets; large to re-download)" "$XDG_CACHE/huggingface"
+	# Per-project junk. Virtualenvs (any directory holding pyvenv.cfg) are never entered.
+	# Stray .pyc/.pyo files outside __pycache__ are NOT removed: they can be the only copy of code.
+	while IFS= read -r -d '' d; do
+		in_virtualenv "$d" && continue
+		name="${d##*/}"
+		plan_add python "" safe rm "Python bytecode/tool cache ($name) — regenerated automatically" "$d"
+	done < <("$CMD_FIND" "$HOME" -xdev \
+		\( -type d \( -name .git -o -name node_modules -o -name .cache -o -name .config -o -name .local \
+			-o -name .var -o -name .npm -o -name .nvm -o -name .pyenv -o -name .cargo -o -name .rustup \
+			-o -name snap -o -name .vscode -o -name .mozilla -o -name .docker -o -name .oh-my-zsh \
+			-o -name .venv -o -name venv \) -prune \) -o \
+		\( -type d \( -name __pycache__ -o -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache \) -print0 -prune \) \
+		2>>"$ERRLOG")
+}
+
+plan_tmp() {
+	# Only YOUR regular files/directories, untouched for 7+ days, never locks, sockets,
+	# credential caches or per-session service directories.
+	local e
+	[ -n "$TMP_REAL" ] || return 0
+	while IFS= read -r -d '' e; do
+		case "${e##*/}" in
+			krb5cc*|*.lock|*.sock|*.socket|*.pid|.X*|.ICE*|.font-unix|.Test-unix|ssh-*|\
+			systemd-private-*|snap-private-tmp|tracker-*|pulse-*|dbus-*|keyring-*|.org.chromium.*|.com.google.*|\
+			.s.PGSQL.*|*-lock|lock-*) continue ;;
+		esac
+		if [ -d "$e" ] && [ ! -L "$e" ]; then
+			# Anything recent or any socket/pipe inside means the directory may be in use.
+			if [ -n "$("$CMD_FIND" "$e" -xdev \( -mtime -7 -o -type s -o -type p \) -print -quit 2>>"$ERRLOG")" ]; then
+				continue
+			fi
+		fi
+		plan_add tmp "" safe rm "your own temp item, untouched for 7+ days" "$e"
+	done < <("$CMD_FIND" "$TMP_REAL" -mindepth 1 -maxdepth 1 -user "$EUID" \( -type f -o -type d \) -mtime +7 -print0 2>>"$ERRLOG")
+}
+
+plan_trash() {
+	local sub
+	for sub in files info expunged; do
+		plan_add trash "" trash contents "permanently emptied (cannot be undone)" "$XDG_DATA/Trash/$sub"
+	done
+}
+
+declare -A CAT_NOTES=()
+note_add() { CAT_NOTES["$1"]+="$2"$'\n'; }
+
+plan_wipe() {
+	# Only apps explicitly selected. Obsidian and Prism are not wipeable (vaults/instances).
+	local app i r found label
+	local -a roots=()
+	for app in "${WIPE_APPS[@]}"; do
+		[ -n "${WIPE_SEL[$app]:-}" ] || [ "$WIPE_ALL" -eq 1 ] || continue
+		label="${APP_LABEL[$app]}"
+		found=0
+		if app_running "$app"; then
+			note_add wipe "$label is running: close it first. Skipped."
+			continue
+		fi
+		for i in "${!INST_APP[@]}"; do
+			[ "${INST_APP[i]}" = "$app" ] || continue
+			roots=()
+			case "${INST_METHOD[i]}" in
+				flatpak*) roots=("${INST_HOME[i]}") ;;
+				*) roots=("${INST_CFG[i]}" "${INST_CACHE[i]}")
+				   [ "$app" = vscode ] && [ "$WITH_EXT" -eq 1 ] && roots+=("${INST_EXT[i]}") ;;
+			esac
+			for r in "${roots[@]}"; do
+				[ -n "$r" ] || continue
+				plan_add wipe "$app" wipe rm "full wipe of $label data (${INST_METHOD[i]})" "$r" && found=1
+			done
+		done
+		[ "$found" -eq 1 ] || note_add wipe "$label: nothing to wipe was found."
+	done
+}
+
+build_plan() {
+	# build_plan CATEGORY...   then wipe (if requested), then finalize
+	local c
+	for c in "$@"; do
+		case "$c" in
+			general) plan_general ;;
+			python) plan_python ;;
+			tmp) plan_tmp ;;
+			trash) plan_trash ;;
+			vscode) plan_vscode ;;
+			chrome|brave) plan_chromium "$c" ;;
+			firefox|zen) plan_gecko "$c" ;;
+			discord|spotify|obsidian) plan_electron "$c" ;;
+			prism) plan_prism ;;
+		esac
+	done
+	[ "$DO_WIPE" -eq 1 ] && plan_wipe
+	plan_finalize
+}
+
+###############################################################################
+# REPORTING HELPERS
+###############################################################################
+
+declare -A CAT_FOUND=() CAT_FREED=() CAT_COUNT=()
+TOTAL_FOUND=0 TOTAL_FREED=0 TOTAL_FAIL=0 TOTAL_COUNT=0
+
+tier_color() {
+	case "$1" in safe) REPLY="$C_OK" ;; extra) REPLY="$C_WARN" ;; *) REPLY="$C_ERR" ;; esac
+}
+
+item_line() {
+	# item_line ICON ICONCOLOR SIZE TIER PATH
+	tier_color "$4"
+	printf "    %s%s%s %s%8s%s  %s%-5s%s %s\n" "$1" "$2" "$C_RESET" "$C_BOLD" "$(hs "$3")" "$C_RESET" "$REPLY" "$4" "$C_RESET" "$5"
+}
+why_line() { printf "      %s└ %s%s\n" "$C_MUTED" "$1" "$C_RESET"; }
+
+section_header() {
+	local cat="$1" tag tagc
+	case "$cat" in
+		trash) tag="TRASH"; tagc="$C_ERR" ;;
+		wipe) tag="WIPE"; tagc="$C_ERR" ;;
+		*) tag="SAFE"; tagc="$C_OK" ;;
+	esac
+	printf "\n  %s▌%s %s%-15s%s %s%s%-5s%s  %s%s%s\n" "$C_ACCENT" "$C_RESET" "$C_BOLD" "${CAT_LABEL[$cat]}" "$C_RESET" \
+		"$C_BOLD" "$tagc" "$tag" "$C_RESET" "$C_MUTED" "${CAT_DESC[$cat]}" "$C_RESET"
+}
+
+print_app_status() {
+	# Which installs of this app were found, and what state is their data in.
+	local app="$1" i found=0
+	for i in "${!INST_APP[@]}"; do
+		[ "${INST_APP[i]}" = "$app" ] || continue
+		found=1
+		printf "    %s· %s via %s%s%s\n" "$C_MUTED" "${APP_LABEL[$app]}" "${INST_METHOD[i]}" "${INST_EXE[i]:+ ($(short_path "${INST_EXE[i]}"))}" "$C_RESET"
+		case "${INST_STATE[i]}" in
+			no-data) printf "      %s⚠ %s%s\n" "$C_WARN" "${INST_NOTE[i]:-installed, but no data directory found}" "$C_RESET" ;;
+			no-profile) printf "      %s⚠ %s%s\n" "$C_WARN" "${INST_NOTE[i]}" "$C_RESET" ;;
+		esac
+	done
+	if [ "$found" -eq 0 ]; then
+		printf "    %s↷ not detected (no package, executable, Flatpak, Snap or AppImage found, and no data)%s\n" "$C_MUTED" "$C_RESET"
+	fi
+}
+
+###############################################################################
+# EXECUTION
+###############################################################################
+
+execute_item() {
+	# execute_item INDEX -> P_RESULT = done | failed:<reason> | skipped:<reason>; P_FREED
+	local i="$1" path kind before after=0 rc=0 err=""
+	path="${P_PATH[i]}"; kind="${P_KIND[i]}"; before="${P_SIZE[i]}"
+	P_FREED[i]=0
+	if [ -L "$path" ]; then P_RESULT[i]="skipped:symlink"; return; fi
+	if ! guard_target "${P_CAT[i]}" "$kind" "$path"; then P_RESULT[i]="skipped:protected ($GUARD_REASON)"; return; fi
+	if [ -n "${P_APP[i]}" ] && [ "${P_TIER[i]}" = extra ] && app_running "${P_APP[i]}"; then
+		P_RESULT[i]="skipped:${APP_LABEL[${P_APP[i]}]} is running: close it and run again to clean this"; return
+	fi
+	[ -e "$path" ] || { P_RESULT[i]="skipped:already gone"; return; }
+	if [ "$kind" = contents ]; then
+		err="$("$CMD_FIND" "$path" -mindepth 1 -maxdepth 1 -exec "$CMD_RM" -rf --one-file-system -- {} + 2>&1)"; rc=$?
+	else
+		err="$("$CMD_RM" -rf --one-file-system -- "$path" 2>&1)"; rc=$?
+	fi
+	if [ "$kind" = contents ]; then
+		size_of "$path"; after="$REPLY"
+		dir_is_empty "$path" || rc=1
+	elif [ -e "$path" ] || [ -L "$path" ]; then
+		size_of "$path"; after="$REPLY"; rc=1
+	fi
+	P_FREED[i]=$((before > after ? before - after : 0))
+	if [ "$rc" -eq 0 ]; then P_RESULT[i]="done"; else P_RESULT[i]="failed:${err:-could not remove everything}"; fi
+}
+
+category_items() {
+	# CAT_IDX = indices of items in state "plan" for this category
+	local c="$1" i
+	CAT_IDX=()
+	for i in "${!P_PATH[@]}"; do
+		[ "${P_CAT[i]}" = "$c" ] && [ "${P_STATE[i]}" = plan ] && CAT_IDX+=("$i")
+	done
+}
+
+show_skipped() {
+	local c="$1" i n_empty=0
+	for i in "${!P_PATH[@]}"; do
+		[ "${P_CAT[i]}" = "$c" ] || continue
+		case "${P_STATE[i]}" in
+			skip) printf "    %s↷ %s%s\n      %s└ %s%s\n" "$C_MUTED" "${P_PATH[i]}" "$C_RESET" "$C_MUTED" "${P_NOTE[i]}" "$C_RESET" ;;
+			empty) n_empty=$((n_empty + 1)) ;;
+		esac
+	done
+	[ "$n_empty" -gt 0 ] && printf "    %s· %d empty or already-clean target(s) not listed%s\n" "$C_MUTED" "$n_empty" "$C_RESET"
+	return 0
+}
+
+run_category() {
+	# run_category CATEGORY : preview (dry-run) or execute one category's plan
+	local c="$1" i found=0 freed=0 failed=0 count=0 verbose=0 label app approved
+	local -a todo=()
+	section_header "$c"
+	[ -n "${CAT_NOTES[$c]:-}" ] && while IFS= read -r label; do [ -n "$label" ] && ui_warn "$label"; done <<< "${CAT_NOTES[$c]}"
+	case "$c" in
+		general|python|tmp|trash|wipe) ;;
+		*) print_app_status "$c"
+		   if app_running "$c"; then
+			   ui_warn "${CAT_LABEL[$c]} is running: items tagged 'extra' are skipped until you close it."
+		   fi ;;
+	esac
+	category_items "$c"
+	todo=("${CAT_IDX[@]}")
+	if [ "$DRY_RUN" -eq 1 ] || [ "$PRINT_ITEMS" -eq 1 ]; then verbose=1; fi
+
+	# Irreversible categories: show exactly what goes, then ask.
+	if [ "$DRY_RUN" -eq 0 ] && { [ "$c" = trash ] || [ "$c" = wipe ]; } && [ "${#todo[@]}" -gt 0 ]; then
+		for i in "${todo[@]}"; do
+			count_children "${P_PATH[i]}"
+			item_line "!" "$C_ERR" "${P_SIZE[i]}" "${P_TIER[i]}" "${P_PATH[i]}"
+			why_line "${P_WHY[i]}"
+		done
+		if [ "$c" = trash ]; then
+			confirm "Permanently empty the Trash? This cannot be undone." || { section_skip "Trash left untouched."; return 0; }
+		else
+			if [ "$WIPE_ALL" -eq 1 ]; then
+				local typed=""
+				if [ "$INTERACTIVE" -ne 1 ]; then ui_warn "--all needs an interactive terminal for its typed confirmation. Nothing wiped."; return 0; fi
+				printf "    %s?%s Type %swipe all%s to confirm wiping EVERY listed app: " "$C_WARN" "$C_RESET" "$C_BOLD" "$C_RESET"
+				read -r typed || typed=""
+				[ "$typed" = "wipe all" ] || { section_skip "Not confirmed. Nothing wiped."; return 0; }
+			else
+				local -a keep=()
+				for app in "${WIPE_APPS[@]}"; do
+					approved=0
+					for i in "${todo[@]}"; do [ "${P_APP[i]}" = "$app" ] && approved=1; done
+					[ "$approved" -eq 1 ] || continue
+					if confirm "Wipe ${APP_LABEL[$app]}? Its history, logins and settings are gone for good."; then
+						for i in "${todo[@]}"; do [ "${P_APP[i]}" = "$app" ] && keep+=("$i"); done
+					else
+						section_skip "Skipped ${APP_LABEL[$app]}"
+					fi
+				done
+				todo=("${keep[@]}")
+			fi
+		fi
+	fi
+
+	for i in "${todo[@]}"; do
+		found=$((found + P_SIZE[i])); count=$((count + 1))
+		if [ "$DRY_RUN" -eq 1 ]; then
+			item_line "◦" "$C_WARN" "${P_SIZE[i]}" "${P_TIER[i]}" "${P_PATH[i]}"
+			why_line "${P_WHY[i]}"
+			continue
+		fi
+		execute_item "$i"
+		case "${P_RESULT[i]}" in
+			done) freed=$((freed + P_FREED[i]))
+				[ "$verbose" -eq 1 ] && item_line "✔" "$C_OK" "${P_FREED[i]}" "${P_TIER[i]}" "${P_PATH[i]}" ;;
+			failed:*) failed=$((failed + 1)); freed=$((freed + P_FREED[i]))
+				item_line "✖" "$C_ERR" "${P_SIZE[i]}" "${P_TIER[i]}" "${P_PATH[i]}"; why_line "failed: ${P_RESULT[i]#failed:}" ;;
+			skipped:*) count=$((count - 1)); found=$((found - P_SIZE[i]))
+				printf "    %s↷ %s%s\n      %s└ %s%s\n" "$C_MUTED" "${P_PATH[i]}" "$C_RESET" "$C_MUTED" "${P_RESULT[i]#skipped:}" "$C_RESET" ;;
+		esac
+	done
+	[ "$verbose" -eq 1 ] && show_skipped "$c"
+
+	CAT_FOUND[$c]="$found"; CAT_FREED[$c]="$freed"; CAT_COUNT[$c]="$count"
+	TOTAL_FOUND=$((TOTAL_FOUND + found)); TOTAL_FREED=$((TOTAL_FREED + freed))
+	TOTAL_COUNT=$((TOTAL_COUNT + count)); TOTAL_FAIL=$((TOTAL_FAIL + failed))
+
+	local noun="items"; [ "$count" -eq 1 ] && noun="item"
+	if [ "$count" -eq 0 ]; then
+		printf "    %s✔ Nothing to clean%s\n" "$C_MUTED" "$C_RESET"
+	elif [ "$DRY_RUN" -eq 1 ]; then
+		printf "    %s◦ %d %s · %s would be freed%s\n" "$C_WARN" "$count" "$noun" "$(hs "$found")" "$C_RESET"
+	elif [ "$failed" -gt 0 ]; then
+		printf "    %s⚠ %d %s · %s freed, %d failed%s\n" "$C_WARN" "$count" "$noun" "$(hs "$freed")" "$failed" "$C_RESET"
+	else
+		printf "    %s✔ %d %s · %s freed%s\n" "$C_OK" "$count" "$noun" "$(hs "$freed")" "$C_RESET"
+	fi
+}
+
+section_skip() { printf "    %s↷ %s%s\n" "$C_MUTED" "$*" "$C_RESET"; }
+
+print_summary() {
+	local c colname="Freed" row_shown
+	[ "$DRY_RUN" -eq 1 ] && colname="Would free"
+	heading "Summary"
+	printf "    %s%-16s %6s %10s %12s%s\n" "$C_MUTED" "Category" "Items" "Found" "$colname" "$C_RESET"
+	for c in "$@"; do
+		[ -n "${CAT_COUNT[$c]:-}" ] || continue
+		row_shown="${CAT_FREED[$c]}"; [ "$DRY_RUN" -eq 1 ] && row_shown="${CAT_FOUND[$c]}"
+		if [ "${CAT_COUNT[$c]}" -eq 0 ]; then
+			printf "    %s%-16s %6s %10s %12s%s\n" "$C_MUTED" "${CAT_LABEL[$c]}" "—" "—" "—" "$C_RESET"
+		else
+			printf "    %-16s %6s %10s %s%12s%s\n" "${CAT_LABEL[$c]}" "${CAT_COUNT[$c]}" "$(hs "${CAT_FOUND[$c]}")" "$C_OK" "$(hs "$row_shown")" "$C_RESET"
+		fi
+	done
+	row_shown="$TOTAL_FREED"; [ "$DRY_RUN" -eq 1 ] && row_shown="$TOTAL_FOUND"
+	printf "    %s%s%s\n" "$C_MUTED" "──────────────────────────────────────────────────" "$C_RESET"
+	printf "    %s%-16s %6s %10s %12s%s\n" "$C_BOLD" "Total" "$TOTAL_COUNT" "$(hs "$TOTAL_FOUND")" "$(hs "$row_shown")" "$C_RESET"
+	[ "$TOTAL_FAIL" -gt 0 ] && printf "    %s%-16s %6s%s\n" "$C_ERR" "Failed" "$TOTAL_FAIL" "$C_RESET"
+	return 0
+}
+
+disk_avail_bytes() {
+	local fs total used avail rest
+	REPLY=0
+	{ read -r _; read -r fs total used avail rest; } < <("$CMD_DF" -P -B1 -- "$HOME" 2>>"$ERRLOG")
+	[[ "${avail:-}" =~ ^[0-9]+$ ]] && REPLY="$avail"
+	return 0
+}
+
+###############################################################################
+# ANALYSIS (read-only)
+###############################################################################
+
+print_disk_space() {
+	local fs total used avail pct rest num width=30 filled i on="" off="" color
+	{ read -r _; read -r fs total used avail pct rest; } < <("$CMD_DF" -P -B1 -- "$HOME" 2>>"$ERRLOG")
+	if ! [[ "${total:-}" =~ ^[0-9]+$ ]]; then ui_warn "Could not read disk space for $HOME"; return 0; fi
+	num="${pct%\%}"; [[ "$num" =~ ^[0-9]+$ ]] || num=0
+	filled=$((num * width / 100))
+	color="$C_OK"; [ "$num" -ge 70 ] && color="$C_WARN"; [ "$num" -ge 90 ] && color="$C_ERR"
+	for ((i = 0; i < width; i++)); do if [ "$i" -lt "$filled" ]; then on+="█"; else off+="░"; fi; done
+	heading "Disk space  (filesystem holding your home)"
+	printf "    %s%s%s%s%s  %s%s%s\n" "$color" "$on" "$C_MUTED" "$off" "$C_RESET" "$C_BOLD" "$pct" "$C_RESET"
+	kv "Filesystem" "$fs"
+	kv "Total" "$(hs "$total")"
+	kv "Used" "$(hs "$used") ($pct)" "$color"
+	kv "Available" "$(hs "$avail")" "$C_OK"
+}
+
+print_installs() {
+	local i app prof n
+	heading "Applications detected"
+	for i in "${!INST_APP[@]}"; do
+		app="${INST_APP[i]}"
+		printf "    %s%s%s  %svia %s%s\n" "$C_BOLD" "${APP_LABEL[$app]}" "$C_RESET" "$C_ACCENT" "${INST_METHOD[i]}" "$C_RESET"
+		[ -n "${INST_EXE[i]}" ] && printf "      %s%-9s%s %s\n" "$C_MUTED" "program" "$C_RESET" "${INST_EXE[i]}"
+		if [ -n "${INST_CFG[i]}" ]; then
+			if [ -d "${INST_CFG[i]}" ]; then size_of "${INST_CFG[i]}"; n=" ($(hs "$REPLY"))"; else n=" (missing)"; fi
+			printf "      %s%-9s%s %s%s\n" "$C_MUTED" "data" "$C_RESET" "${INST_CFG[i]}" "$n"
+		fi
+		if [ -n "${INST_CACHE[i]}" ] && [ -d "${INST_CACHE[i]}" ]; then
+			size_of "${INST_CACHE[i]}"
+			printf "      %s%-9s%s %s (%s)\n" "$C_MUTED" "cache" "$C_RESET" "${INST_CACHE[i]}" "$(hs "$REPLY")"
+		fi
+		if [ -n "${INST_EXT[i]}" ] && [ -d "${INST_EXT[i]}" ]; then
+			size_of "${INST_EXT[i]}"
+			printf "      %s%-9s%s %s (%s)  %sprotected%s\n" "$C_MUTED" "extensions" "$C_RESET" "${INST_EXT[i]}" "$(hs "$REPLY")" "$C_OK" "$C_RESET"
+		fi
+		case "$app" in
+			chrome|brave) chromium_profiles "${INST_CFG[i]}"; [ "${#CHROMIUM_PROFILES[@]}" -gt 0 ] || continue
+				printf "      %s%-9s%s" "$C_MUTED" "profiles" "$C_RESET"
+				for prof in "${CHROMIUM_PROFILES[@]}"; do printf " [%s]" "${prof##*/}"; done; echo ;;
+			firefox|zen) [ -n "${INST_CFG[i]}" ] || continue; gecko_profiles "${INST_CFG[i]}"
+				printf "      %s%-9s%s" "$C_MUTED" "profiles" "$C_RESET"
+				for prof in "${GECKO_PROFILES[@]}"; do printf " [%s]" "${prof##*/}"; done; echo ;;
+		esac
+		case "${INST_STATE[i]}" in
+			no-data|no-profile) printf "      %s⚠ %s%s\n" "$C_WARN" "${INST_NOTE[i]}" "$C_RESET" ;;
+		esac
+	done
+	for app in "${NOT_DETECTED[@]}"; do
+		printf "    %s%s  ↷ not detected (no package, executable, Flatpak, Snap, AppImage or data)%s\n" "$C_MUTED" "${APP_LABEL[$app]}" "$C_RESET"
+	done
+	if find_cmd docker >/dev/null; then
+		printf "    %sDocker  ↷ installed; untouched by policy%s\n" "$C_MUTED" "$C_RESET"
+	fi
+}
+
+print_candidates() {
+	local c i any
+	heading "Cleanup candidates  (● planned · ↷ skipped)"
+	for c in "${ALL_CATS[@]}" wipe; do
+		any=0
+		for i in "${!P_PATH[@]}"; do
+			[ "${P_CAT[i]}" = "$c" ] || continue
+			case "${P_STATE[i]}" in plan|skip) ;; *) continue ;; esac
+			if [ "$any" -eq 0 ]; then printf "\n    %s%s%s\n" "$C_BOLD" "${CAT_LABEL[$c]}" "$C_RESET"; any=1; fi
+			case "${P_STATE[i]}" in
+				plan) item_line "●" "$C_OK" "${P_SIZE[i]}" "${P_TIER[i]}" "${P_PATH[i]}"; why_line "${P_WHY[i]}" ;;
+				skip) printf "    %s↷ %s%s\n" "$C_MUTED" "${P_PATH[i]}" "$C_RESET"; why_line "${P_NOTE[i]}" ;;
+			esac
+		done
+	done
+}
+
+print_protected() {
+	local i p
+	heading "Protected  (never touched by any cleanup)"
+	for i in "${!PROT_PATH[@]}"; do
+		p="${PROT_PATH[i]}"
+		[ -n "${PROT_STATIC["$p"]:-}" ] && continue
+		[ -e "$p" ] || continue
+		size_of "$p"
+		printf "    %s%8s%s  %s\n      %s└ %s%s\n" "$C_BOLD" "$(hs "$REPLY")" "$C_RESET" "$p" "$C_MUTED" "${PROT_WHY[i]}" "$C_RESET"
+	done
+	printf "    %s·  every other file in your home directory (documents, projects, .venv, vaults, ...) is never planned%s\n" "$C_MUTED" "$C_RESET"
+}
+
+top_children() {
+	# top_children DIR COUNT [annotate-function]
+	local dir="$1" n="$2" fn="${3:-}" sz p t i best
+	local -a kids=() S=() P=()
+	shopt -s dotglob; kids=("$dir"/*); shopt -u dotglob
+	[ "${#kids[@]}" -gt 0 ] || return 0
+	while IFS=$'\t' read -r sz p; do S+=("$sz"); P+=("$p"); done < <("$CMD_DU" -sB1 -x -- "${kids[@]}" 2>>"$ERRLOG")
+	for ((t = 0; t < n; t++)); do
+		best=-1
+		for i in "${!S[@]}"; do
+			[ "${S[i]}" = x ] && continue
+			if [ "$best" -lt 0 ] || [ "${S[i]}" -gt "${S[best]}" ]; then best="$i"; fi
+		done
+		[ "$best" -ge 0 ] || break
+		REPLY=""
+		[ -n "$fn" ] && "$fn" "${P[best]}"
+		printf "    %s%8s%s  %s  %s%s%s\n" "$C_BOLD" "$(hs "${S[best]}")" "$C_RESET" "$(short_path "${P[best]}")" "$C_MUTED" "$REPLY" "$C_RESET"
+		S[best]=x
+	done
+}
+
+cache_status() {
+	local k
+	REPLY="left alone (not on the allow-list)"
+	[ -n "${CAND_SEEN["$1"]:-}" ] && { REPLY="cleanup candidate"; return; }
+	for k in "${P_PATH[@]}"; do
+		if [[ "$k/" == "$1/"* ]]; then REPLY="contains cleanup candidates"; return; fi
+	done
+}
+
+run_analyze() {
+	heading "Analysis (read-only: nothing is deleted)"
+	print_disk_space
+	print_installs
+	print_candidates
+	print_protected
+	heading "Largest items in your home directory"
+	top_children "$HOME" 20
+	heading "Largest entries in $(short_path "$XDG_CACHE")  (what the allow-list does and does not cover)"
+	top_children "$XDG_CACHE" 12 cache_status
+	echo
+}
+
+###############################################################################
+# CLI
+###############################################################################
+
+help_opt() {
+	local flag="$1" line
+	shift
+	printf "    %s%-24s%s%s\n" "$C_INFO" "$flag" "$C_RESET" "$1"
+	shift
+	for line in "$@"; do printf "    %-24s%s%s%s\n" "" "$C_MUTED" "$line" "$C_RESET"; done
+}
+help_head() { printf "\n  %s%s%s\n" "$C_BOLD$C_ACCENT" "$1" "$C_RESET"; }
+
+usage() {
+	printf "\n  %s%sKleenex%s %sv%s — safe disk cleanup for Linux desktops%s\n" "$C_BOLD" "$C_ACCENT" "$C_RESET" "$C_MUTED" "$KLEENEX_VERSION" "$C_RESET"
+	help_head "USAGE"
+	printf "    %s [options]      (no options: show this help)\n" "$SCRIPT_NAME"
+	help_head "ACTIONS  (at least one is required)"
+	help_opt "--safe, -s" "Clean every category below (Trash excluded). Never touches logins,"
+	help_opt "" "history, sessions, extensions, settings or your files. Targets tagged"
+	help_opt "" "'extra' (offline site caches, downloaded models/runtimes, Prism game"
+	help_opt "" "downloads) are included but skipped while their app is running."
+	help_opt "--safe-dry-run, -sdr" "Same as --safe but only PRINT the exact plan. Deletes nothing."
+	help_opt "--only, -o CAT[,CAT]" "Clean only these categories (repeatable). Overrides --safe's list."
+	help_opt "--trash" "Also empty the Trash (irreversible, asks first). Alone: only the Trash."
+	help_opt "--analyze, -a" "Report-only: disk, detected apps/profiles/caches, candidates, protected data."
+	help_opt "--wipe, -w" "DANGEROUS: remove whole app data. Requires explicit app flags:"
+	help_opt "" "--chrome --brave --firefox --discord --spotify --zen --vscode"
+	help_opt "" "or --all (wipes every supported app; typed confirmation, ignores --yes)."
+	help_opt "" "Refuses to touch an app that is running. Not combinable with --only."
+	help_head "MODIFIERS  (need an action)"
+	help_opt "--print, -p" "List every target while cleaning (dry-run always lists them)."
+	help_opt "--yes, -y" "Pre-answer prompts for the Trash and for explicitly named wipe apps."
+	help_opt "--with-extensions" "With --wipe --vscode: also remove the installed extensions."
+	help_opt "--verbose, -v" "Show read warnings collected while scanning."
+	help_opt "--no-color" "Disable colors (also: NO_COLOR, or output not a terminal)."
+	help_opt "--help, -h / --version" "This help / version."
+	help_head "CATEGORIES  (for --only)"
+	printf "    general python tmp vscode chrome brave firefox discord spotify zen obsidian prism trash\n"
+	help_head "HOW OPTIONS COMBINE"
+	cat <<EOF
+    --analyze alone only reports. With another action it reports first.
+    --safe-dry-run applies to everything in the same run (cleaning AND wipe).
+    --safe + --wipe runs the safe clean, then the wipe (each shows its plan).
+    --only X + --safe: only X runs. --only + --wipe is rejected as ambiguous.
+    Wipe app flags, --all and --with-extensions are rejected without --wipe.
+    --wipe with no app flag and no --all is rejected, even with --yes.
+EOF
+	help_head "EXAMPLES"
+	cat <<EOF
+    $SCRIPT_NAME --analyze                $SCRIPT_NAME -sdr          (look first)
+    $SCRIPT_NAME --safe                   $SCRIPT_NAME -s --print
+    $SCRIPT_NAME -o chrome,vscode         $SCRIPT_NAME --trash
+    $SCRIPT_NAME --wipe --chrome          $SCRIPT_NAME -sdr --wipe --brave
+EOF
+	echo
+}
+
+add_only() {
+	local list="$1" c
+	local -a parts=()
+	IFS=, read -r -a parts <<< "$list"
+	[ "${#parts[@]}" -gt 0 ] || die 1 "--only needs a category."
+	for c in "${parts[@]}"; do
+		case " ${ALL_CATS[*]} " in
+			*" $c "*) ONLY_CATS+=("$c") ;;
+			*) usage; die 1 "Unknown category for --only: '$c'" ;;
+		esac
+	done
+}
+
+parse_args() {
+	[ $# -gt 0 ] || { usage; exit 0; }
+	local a app
+	while [ $# -gt 0 ]; do
+		a="$1"
+		case "$a" in
+			--safe|-s) DO_SAFE=1 ;;
+			--safe-dry-run|-sdr) DO_SAFE=1; DRY_RUN=1 ;;
+			--print|-p) PRINT_ITEMS=1 ;;
+			--analyze|-a) ANALYZE=1 ;;
+			--only|-o) shift; [ $# -gt 0 ] || die 1 "--only needs a category."; add_only "$1" ;;
+			--only=*) add_only "${a#--only=}" ;;
+			--trash) DO_TRASH=1 ;;
+			--deep) die 1 "--deep was removed: --safe (-s) now includes those targets. Preview first with: $SCRIPT_NAME -sdr" ;;
+			--wipe|-w) DO_WIPE=1 ;;
+			--all) WIPE_ALL=1 ;;
+			--with-extensions) WITH_EXT=1 ;;
+			--chrome|--brave|--firefox|--discord|--spotify|--zen|--vscode) WIPE_SEL["${a#--}"]=1 ;;
+			--yes|-y) AUTO_YES=1 ;;
+			--verbose|-v) VERBOSE=1 ;;
+			--no-color) NO_COLOR_FLAG=1 ;;
+			--help|-h) usage; exit 0 ;;
+			--version) printf 'kleenex %s\n' "$KLEENEX_VERSION"; exit 0 ;;
+			*) usage; die 1 "Unknown option: $a" ;;
+		esac
+		shift
+	done
+	init_colors
+
+	# --- validation: ambiguous or unsafe combinations fail before anything runs
+	local napps=${#WIPE_SEL[@]}
+	if [ "$DO_WIPE" -eq 0 ] && { [ "$napps" -gt 0 ] || [ "$WIPE_ALL" -eq 1 ] || [ "$WITH_EXT" -eq 1 ]; }; then
+		die 1 "App flags, --all and --with-extensions only make sense together with --wipe."
+	fi
+	if [ "$DO_WIPE" -eq 1 ]; then
+		[ "${#ONLY_CATS[@]}" -eq 0 ] || die 1 "--wipe cannot be combined with --only (ambiguous). Run them separately."
+		[ "$napps" -gt 0 ] || [ "$WIPE_ALL" -eq 1 ] || die 1 "--wipe needs explicit apps (--chrome --brave --firefox --discord --spotify --zen --vscode) or --all. Nothing was changed."
+		[ "$napps" -eq 0 ] || [ "$WIPE_ALL" -eq 0 ] || die 1 "Use either named apps or --all, not both."
+		[ "$WITH_EXT" -eq 0 ] || [ -n "${WIPE_SEL[vscode]:-}" ] || [ "$WIPE_ALL" -eq 1 ] || die 1 "--with-extensions applies to --wipe --vscode."
+	fi
+	if [ "$DO_SAFE" -eq 0 ] && [ "${#ONLY_CATS[@]}" -eq 0 ] && [ "$DO_TRASH" -eq 0 ] && [ "$DO_WIPE" -eq 0 ] && [ "$ANALYZE" -eq 0 ]; then
+		die 1 "Nothing to do: add an action (--safe, --safe-dry-run, --only, --trash, --wipe or --analyze). Nothing was changed."
+	fi
+}
+
+select_categories() {
+	local c
+	RUN_CATS=()
+	if [ "${#ONLY_CATS[@]}" -gt 0 ]; then
+		for c in "${ONLY_CATS[@]}"; do SEL_CAT["$c"]=1; done
+	elif [ "$DO_SAFE" -eq 1 ]; then
+		for c in "${SAFE_CATS[@]}"; do SEL_CAT["$c"]=1; done
+	fi
+	[ "$DO_TRASH" -eq 1 ] && SEL_CAT[trash]=1
+	for c in "${ALL_CATS[@]}"; do [ -n "${SEL_CAT[$c]:-}" ] && RUN_CATS+=("$c"); done
+	[ "$DO_WIPE" -eq 1 ] && RUN_CATS+=(wipe)
+	return 0
+}
+
+main() {
+	parse_args "$@"
+	resolve_commands
+	if [ "${#MISSING_CMDS[@]}" -gt 0 ]; then
+		banner
+		ui_err "Required command(s) not found: ${MISSING_CMDS[*]}"
+		ui_err "Searched: ${SYSTEM_PATH} and your PATH. Install coreutils/findutils (or fix PATH) and retry."
+		exit 3
+	fi
+	init_env
+	select_categories
+	banner
+	[ "$DRY_RUN" -eq 1 ] && ui_warn "DRY RUN: nothing will be deleted."
+	[ -z "$CMD_DPKG_QUERY" ] && ui_info "dpkg-query not found: APT installs are detected from their executables only."
+
+	discover_apps
+	local -a need=()
+	local c
+	if [ "$ANALYZE" -eq 1 ]; then need=("${ALL_CATS[@]}"); else
+		for c in "${RUN_CATS[@]}"; do [ "$c" = wipe ] || need+=("$c"); done
+	fi
+	build_plan "${need[@]}"
+
+	if [ "$ANALYZE" -eq 1 ]; then run_analyze; fi
+	if [ "${#RUN_CATS[@]}" -eq 0 ]; then report_scan_warnings; exit 0; fi
+
+	disk_avail_bytes; local before="$REPLY"
+	echo
+	ui_info "Run:         ${C_BOLD}$([ "$DRY_RUN" -eq 1 ] && echo "dry run" || echo "real cleanup")${C_RESET}${C_RESET}  ·  categories: ${RUN_CATS[*]}"
+	ui_info "Available:   ${C_BOLD}$(hs "$before")${C_RESET}"
+
+	for c in "${RUN_CATS[@]}"; do run_category "$c"; done
+	print_summary "${RUN_CATS[@]}"
+	disk_avail_bytes; local after="$REPLY"
+
+	heading "Storage"
+	if [ "$DRY_RUN" -eq 1 ]; then
+		kv "Available" "$(hs "$after")"
+		echo; ui_warn "DRY RUN complete: no files were deleted."
+	else
+		kv "Before" "$(hs "$before")"
+		kv "After" "$(hs "$after")" "$C_OK"
+		if [ "$after" -ge "$before" ]; then
+			kv "Disk delta" "+$(hs $((after - before)))  (measured freed space; other programs may also write)" "$C_OK"
+		else
+			kv "Disk delta" "-$(hs $((before - after)))  (other programs used more space during the run)" "$C_WARN"
+		fi
+		kv "Removed" "$(hs "$TOTAL_FREED")  (sum of per-target measurements)"
+		echo
+		if [ "$TOTAL_FAIL" -gt 0 ]; then ui_warn "Finished with $TOTAL_FAIL failed target(s): see above."; else ui_ok "${C_BOLD}Done.${C_RESET}"; fi
+	fi
+	report_scan_warnings
+	echo
+	[ "$TOTAL_FAIL" -eq 0 ]
+}
+
+# Run only when executed, not when sourced (lets the test-suite call functions).
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	main "$@"
+fi

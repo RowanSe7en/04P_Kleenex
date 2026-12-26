@@ -12,7 +12,7 @@
 [![Shell](https://img.shields.io/badge/Shell-Bash-121011?style=for-the-badge\&logo=gnubash\&logoColor=white)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/Platform-1337_Ubuntu%20%2F%20Linux-E95420?style=for-the-badge\&logo=ubuntu\&logoColor=white)](.)
 [![Type](https://img.shields.io/badge/Type-Cleanup%20Utility-1E90FF?style=for-the-badge)](.)
-[![Status](https://img.shields.io/badge/Status-Finished-success?style=for-the-badge)](.)
+[![Status](https://img.shields.io/badge/Status-Beta-success?style=for-the-badge)](.)
 [![Mode](https://img.shields.io/badge/Mode-Dry--Run%20Support-gold?style=for-the-badge)](.)
 
 </div>
@@ -21,291 +21,234 @@
 
 > *Wipe away the clutter.*
 
-Disk-space cleanup script for **1337/42 Ubuntu PCs**. Made by Bilal Rouane (42 intra: `brouane`).
+Safe, evidence-based disk cleanup for **1337/42 Ubuntu PCs** (any Linux desktop works). Made by Bilal Rouane (42 intra: `brouane`). Bash only, version 2.
 
-Clears out caches, junk, and trash across your `$HOME` with category-based cleaning that is **safe by default** — the normal run only ever deletes regenerable cache and junk, never your logins, history, cookies, passwords, sessions, or extension settings. A separate, explicitly opt-in `--wipe` mode exists for anyone who wants to fully wipe an app's entire profile data.
+- **Detects, never assumes.** Every app is looked up as APT/native, Flatpak (user *and* system), Snap and AppImage, and its real data location is resolved. A missing `~/.var/app/<id>` never means "not installed".
+- **Plans first, then acts.** One plan (absolute paths, sizes, reasons) is built. `--safe-dry-run` prints it; a real run executes that same plan. Overlapping targets are collapsed, never counted twice.
+- **Allow-list + independent guard.** Only named, known-disposable cache/log/temp folders are ever planned, and a second guard refuses anything protected, both when planning and right before each deletion.
+- **Never your data.** Logins, cookies, history, bookmarks, sessions, extensions and their data, settings, vaults, game instances, virtualenvs and your files are never targeted by a cleanup. Only `--wipe` can remove an app's data, and only for apps you name.
 
 ## Clone & setup
 
 ```bash
 git clone https://github.com/RowanSe7en/04P_Kleenex
 cd 04P_Kleenex
-chmod +x kleenex
+chmod +x Kleenex
 ```
 
-Show usage:
+The recommended routine is look, preview, run:
 
 ```bash
-./kleenex
+./Kleenex --analyze      # 1. what is installed, where its data lives, what could be cleaned, what is protected
+./Kleenex -sdr           # 2. the exact plan, nothing deleted
+./Kleenex --safe         # 3. do it
 ```
 
-*(running with no arguments shows the same thing as `--help`)*
-
-Run the full default safe clean:
-
-```bash
-./kleenex --safe
-```
+Running with no arguments (or `--help`) shows the usage. It works from bash, zsh, fish or a launcher: it re-executes itself under bash and finds its tools even with an incomplete `PATH`. It refuses to run as root.
 
 ## Options
 
 | Flag | Short | Description |
 |---|---|---|
-| `--safe` | `-s` | Run the full default safe clean (see [what it cleans](#what--safe--s-cleans)) |
-| `--safe-dry-run` | `-sdr` | Show what would be deleted, delete nothing |
-| `--print` | `-p` | Print each target path before deleting it |
-| `--analyze` | `-a` | Report-only: show biggest space consumers in `$HOME` plus disk usage. Deletes nothing. |
-| `--only CATEGORY` | `-o CATEGORY` | Run exactly one category: `general`, `python`, `vscode`, `chrome`, `firefox`, `brave`, `discord`, `spotify`, `zen` |
-| `--wipe` | `-w` | **DANGEROUS.** Fully wipe one or more apps' entire profile data. See [Wipe mode](#wipe-mode---wipe--w) below. |
-| `--firefox` | | With `--wipe`: target Firefox |
-| `--brave` | | With `--wipe`: target Brave |
-| `--discord` | | With `--wipe`: target Discord |
-| `--spotify` | | With `--wipe`: target Spotify |
-| `--zen` | | With `--wipe`: target Zen Browser |
-| `--chrome` | | With `--wipe`: target Chrome |
-| `--vscode` | | With `--wipe`: target VS Code |
-| `--yes` | `-y` | Auto-confirm wipe prompts (no `[y/N]` asked) |
-| `--help` | `-h` | Show usage |
+| `--safe` | `-s` | Clean every category (Trash excluded). See [what it cleans](#what---safe---s-cleans) |
+| `--safe-dry-run` | `-sdr` | Same as `--safe`, but only print the exact plan. Deletes nothing |
+| `--only CAT[,CAT]` | `-o` | Clean only these categories (repeatable, `--only=CAT` also works) |
+| `--trash` | | Also empty the Trash (irreversible, asks first). Used alone: only the Trash |
+| `--analyze` | `-a` | Read-only report: disk, detected apps/profiles/caches, candidates, protected data |
+| `--wipe` | `-w` | **DANGEROUS.** Remove an app's whole data. Needs explicit apps, see [Wipe mode](#wipe-mode---wipe--w) |
+| `--chrome` `--brave` `--firefox` `--discord` `--spotify` `--zen` `--vscode` | | With `--wipe`: the app(s) to wipe |
+| `--all` | | With `--wipe`: wipe every supported app (typed confirmation required) |
+| `--with-extensions` | | With `--wipe --vscode`: also remove installed extensions |
+| `--print` | `-p` | List every target during a real run (a dry-run always lists them) |
+| `--yes` | `-y` | Pre-answer the Trash prompt and the prompts for explicitly named wipe apps |
+| `--verbose` | `-v` | Show read warnings collected while scanning |
+| `--no-color` | | Disable colors (also: `NO_COLOR`, or output that is not a terminal) |
+| `--help` / `--version` | `-h` | Usage / version |
 
-Every flag works **standalone** — none of them need `--safe`/`-s` to do something. `-s` is only there if you want to be explicit. Standalone flags that don't pick a specific scope fall back to the full default safe clean (same as `--safe`).
-
-`--wipe`/`-w` also accepts the typo-tolerant aliases `--extreem`, `-wipe`, and `-extreem`.
+Categories for `--only`: `general python tmp vscode chrome brave firefox discord spotify zen obsidian prism trash`.
 
 ### Examples
 
 ```bash
-./kleenex                        # no args: shows usage/help, does nothing
-./kleenex --safe                 # full safe clean
-./kleenex --safe-dry-run         # preview everything, delete nothing
-./kleenex -sdr                   # same as --safe-dry-run
-./kleenex --analyze              # report biggest space hogs, exit — nothing deleted
-./kleenex -a -s                  # report space hogs, then run the full safe clean
-./kleenex --only vscode          # clean only VS Code
-./kleenex -o zen                 # clean only Zen Browser's cache
-./kleenex --wipe --brave         # DANGEROUS: fully wipe Brave's entire profile
-./kleenex -w --discord           # DANGEROUS: fully wipe Discord's entire profile
-./kleenex --wipe --brave --discord --zen   # wipe all three
-./kleenex --wipe --chrome --vscode         # wipe Chrome and VS Code
-./kleenex --wipe --yes           # DANGEROUS: wipe ALL 7 supported apps, no prompts
+./Kleenex                              # no args: shows usage, does nothing
+./Kleenex --analyze                    # report only
+./Kleenex -sdr                         # preview the full clean
+./Kleenex --safe                       # full clean
+./Kleenex -s -p                        # full clean, print every target
+./Kleenex -o chrome,vscode             # only Chrome and VS Code
+./Kleenex --only=zen -sdr              # preview Zen only
+./Kleenex --trash                      # empty the Trash (asks first)
+./Kleenex -s --trash                   # full clean + Trash
+./Kleenex -a -s                        # report first, then the full clean
+./Kleenex --wipe --chrome              # DANGEROUS: wipe Chrome's data (asks first)
+./Kleenex -sdr --wipe --brave          # preview what a Brave wipe would remove
+./Kleenex --wipe --all                 # DANGEROUS: every app (you must type "wipe all")
 ```
 
-## Modes
+### How options combine
 
-- **No arguments** — shows the same usage/help text as `--help`/`-h` and exits. Nothing is cleaned.
-- **`--safe` / `-s`** — runs all nine categories in order: `general → python → vscode → chrome → firefox → brave → discord → spotify → zen`. Every category is cache/junk-only; nothing destructive runs here.
-- **`--only` / `-o` `CATEGORY`** — runs exactly one category, skips the rest. Valid values: `general`, `python`, `vscode`, `chrome`, `firefox`, `brave`, `discord`, `spotify`, `zen`.
-- **`--safe-dry-run` / `-sdr`** — runs the full selected scope but never calls `rm`; reports what *would* be freed. Also auto-skips wipe confirmation prompts (since nothing is actually deleted). Used alone it previews the **full default safe clean**.
-- **`--print` / `-p`** — prints every target path as it's processed. Used alone it runs the **full default safe clean** with per-target output.
-- **`--analyze` / `-a`** — **read-only**, the only flag that does *not* fall back to the default clean on its own. Used alone it reports the largest items under `~/.var/app`, `~/.cache`, `~/.config`, `~/.local/share`, and top-level `$HOME`, sorted by size, plus total/used/available disk space — then **exits immediately without deleting anything**. Combine with any other action (e.g. `-a -s`, `--analyze --only chrome`) to see the report first, then have that action run right after.
-- **`--wipe` / `-w`** — the only destructive mode. Never runs as part of `--safe`. See [Wipe mode](#wipe-mode---wipe--w) below.
+- **An action is required.** `--print`, `--yes`, `--verbose` on their own are rejected: nothing runs.
+- `--analyze` alone only reports. With another action it reports first, then runs it.
+- `--only X` narrows `--safe` to X (`-s -o chrome` = only Chrome). `--only` together with `--wipe` is rejected as ambiguous.
+- `--safe-dry-run` makes the whole run a preview, including a wipe.
+- `--safe --wipe --chrome` runs the safe clean first, then the wipe, each with its own plan.
+- App flags, `--all` and `--with-extensions` are rejected without `--wipe`.
+- `--wipe` with no app flag and no `--all` is rejected **even with `--yes`**. It never silently means "every app".
+- `--all` with named apps is rejected. `--all` ignores `--yes` and always asks for a typed `wipe all` on a terminal.
+- `--deep` (from earlier drafts) no longer exists: its targets are part of `--safe`. Using it prints a pointer to `-sdr`.
 
-### Mixing flags
+Exit codes: `0` success, `1` usage error or some targets failed to delete, `2` refused to start (running as root, bad `HOME`), `3` a required tool (`rm du df find mktemp`) is missing.
 
-```bash
-./kleenex -s -p                          # safe clean, print every target
-./kleenex --only firefox --safe-dry-run  # preview Firefox cache cleanup only
-./kleenex -a --only chrome               # disk report, then clean Chrome only
-./kleenex -s --wipe --brave              # safe clean first, then wipe Brave
-./kleenex --wipe --spotify -sdr          # preview what a Spotify wipe would remove
-```
+## Where it looks
 
-Rules of thumb when mixing:
+| App | APT / native | Flatpak (`~/.var/app/<id>/…`, user or system install) | Snap |
+|---|---|---|---|
+| Chrome | `~/.config/google-chrome`, `~/.cache/google-chrome` | `com.google.Chrome` | none |
+| Brave | `~/.config/BraveSoftware/Brave-Browser`, `~/.cache/BraveSoftware/Brave-Browser` | `com.brave.Browser` | `~/snap/brave` |
+| VS Code | `~/.config/Code`; extensions in `~/.vscode` (protected) | `com.visualstudio.code` | classic snap = native paths |
+| Firefox | profiles from `profiles.ini` in `~/.mozilla/firefox` or `~/.config/mozilla/firefox`; cache `~/.cache/mozilla/firefox` | `org.mozilla.firefox` | `~/snap/firefox/common` |
+| Zen Browser | profiles from `profiles.ini` in `~/.zen` or `~/.config/zen`; cache `~/.cache/zen` | `app.zen_browser.zen` | none |
+| Discord | `~/.config/discord` | `com.discordapp.Discord` | `~/snap/discord` |
+| Spotify | `~/.config/spotify` | `com.spotify.Client` | `~/snap/spotify` |
+| Obsidian | `~/.config/obsidian` (AppImages are found in `$HOME`, `~/Applications`, `~/Downloads`, `/opt`…) | `md.obsidian.Obsidian` | `~/snap/obsidian` |
+| Prism Launcher | `~/.local/share/PrismLauncher` | `org.prismlauncher.PrismLauncher` | none |
 
-- **`--only` takes priority over everything.** If `--only CATEGORY` is present, only that one category runs — `--wipe` is silently ignored when combined with `--only`.
-- **`--wipe` alone** (no `--safe`/`-s`) runs only the wipe — no safe categories are touched.
-- **`--wipe` + `--safe`/`-s`** runs the full safe clean first, then the wipe afterward.
-- **`--firefox`/`--brave`/`--discord`/`--spotify`/`--zen`/`--chrome`/`--vscode` require `--wipe`**. Using any of them without `--wipe` is a hard error: the script prints an error message and exits.
-- **`--wipe` with no app flag** wipes all seven supported apps (prints a warning first). Be careful combining this with `--yes`.
-- **`--yes`/`-y`** only matters for `--wipe` confirmation prompts. It's irrelevant if `--wipe` isn't running.
-- **`--safe-dry-run`/`-sdr`** makes `--yes`/`-y` moot: dry-run never prompts and never deletes, with or without `--yes`.
-- **`--analyze`/`-a`** combined with any other flag still runs that other flag; it only exits early when it's the *sole* flag given.
+Installs are detected through `dpkg-query` (APT), executables, `flatpak list`, Flatpak/Snap folders and AppImage files. An app can have several installs at once; each is reported by `--analyze`. If an app is installed but its data cannot be found, Kleenex says so (for example "Flatpak installed, no user data dir yet", or "Firefox installed, no profile could be confirmed") instead of calling it "not installed". Docker is never touched.
 
 ## Reading the output
 
-Every category prints the same way, so a run is easy to scan:
-
 ```text
-  ▌ Chrome       SAFE    Caches & temp data  (logins, history & settings untouched)
-    ◦    1.9M  Flatpak cache                  ~/.var/app/com.google.Chrome/cache/blob
-    ◦  488.2K  Cache                          ~/.var/app/com.google.Chrome/config/google-chrome/Default/Cache/c1
-    ◦ 2 items · 2.4M would be freed
+  ▌ Google Chrome  SAFE   Caches & crash/metrics data  (profiles, logins, extensions kept)
+    · Google Chrome via apt (/usr/bin/google-chrome)
+    ◦     4.0M  safe   /home/you/.config/google-chrome/BrowserMetrics
+      └ scratch usage-metrics files
+    ◦   448.2M  extra  /home/you/.config/google-chrome/Default/Service Worker/CacheStorage
+      └ site-managed offline cache: may reset offline web apps · profile "Default"
+    ◦ 26 items · 1.2G would be freed
 
-  ▌ Brave        SAFE    Caches & temp data  (logins, history & settings untouched)
-    ↷ Not found (Flatpak) — skipped
+  ▌ Firefox        SAFE   Caches only  (profiles, logins, extensions kept)
+    · Firefox via apt (/usr/bin/firefox)
+      ⚠ installed, but no profile could be confirmed (no usable profiles.ini under …)
+    ✔ Nothing to clean
 ```
 
-- **Header:** `▌ Name  MODE  what it cleans`. The mode tag is `SAFE` (cache/junk only), `MEDIUM` (VS Code, which also clears editor history) or `WIPE` (full data wipe).
-- **Item lines** (shown with `--print` or `--safe-dry-run`): `icon  size  label  path`, with `~` standing in for `$HOME`. `✔` means removed, `◦` means "would be removed" (dry-run).
-- **Subtotal:** every category ends with `✔ N items · SIZE freed` (or `◦ … would be freed` in a dry-run), or `✔ Already clean` when there was nothing to remove.
-- **Skips:** an app that isn't installed prints `↷ Not found (Flatpak) — skipped` instead of silently disappearing.
-- **Summary table:** found vs. freed per category (`Would free` in a dry-run), a total row and the number of targets touched. The `Wipe` row only appears when `--wipe` ran.
-- **Storage:** available space before and after, plus the real disk delta on non-dry-run runs.
+- **Header:** `▌ Name  TAG  what it cleans`. The tag is `SAFE`, `TRASH` (irreversible) or `WIPE`.
+- **Install lines:** how each app was detected, plus a warning when data or a profile is missing.
+- **Item lines:** `icon  size  tier  absolute path`, with the reason on the line below. `✔` removed, `◦` would be removed (dry-run), `✖` failed, `↷` skipped with the reason (protected, symlink, covered by a larger target, app running).
+- **Tiers:** `safe` rebuilds itself invisibly. `extra` is re-downloadable or site-managed data (offline site caches, downloaded models, Prism game files); it is included in `--safe` but only while its app is **closed**.
+- **Subtotal and summary:** every category ends with a count and size. The summary table shows found vs. freed (`Would free` in a dry-run). The storage block shows available space before and after, the disk delta, and the sum of per-target measurements.
+- Deletion failures are listed with the error, and the exit code becomes `1`.
 
-Colors use a blue accent (green = ok, amber = caution, red = danger). They switch off automatically when the output isn't a terminal (for example when piped to a file), or when `NO_COLOR` is set. Set `FORCE_COLOR=1` to keep them in a pipe.
+Colors use a blue accent (green ok, amber caution, red danger) and switch off automatically when the output is not a terminal, or when `NO_COLOR` is set. `FORCE_COLOR=1` keeps them in a pipe.
 
 ## What `--safe` / `-s` cleans
 
-Every path is checked before anything is touched. Missing files and directories are silently skipped — no errors, no warnings.
+Only the paths below can ever be planned. Missing paths are skipped. Symlinks are never followed or removed.
 
 ### `general`
 
-Cross-cutting junk, trash, and miscellaneous app caches. Runs first in every default clean.
-
-- `~/.42*` and `~/.zcompdump*` — 42/shell leftovers
-- `~/.local/share/Trash/files/*` and `Trash/info/*` — Trash
-- `~/.cache/*` — general cache (includes `~/.cache/thumbnails/*`)
-- `~/.thumbnails/*` — old-style thumbnail cache
-- Desktop junk: stray `.DS_Store` files, `Piscine Rules *.mp4`, `PLAY_ME.webloc`
-- `/tmp/*` — any file/dir in `/tmp` that you own
-- Stray `*.log` and `LOG.old` files anywhere under `$HOME` — **except** inside `~/.config/*` and `~/.var/app/*/config/*`, because some databases (LevelDB, used by Chrome/Brave/Electron apps for extension storage and IndexedDB) name their live uncommitted data files `*.log`. Deleting those corrupts or resets the database. Real disposable log files (build output, app logs, project dirs) are almost always outside these config trees, so the exclusion is safe.
-- **Obsidian** (`~/.config/obsidian`): `Cache`, `Code Cache`, `GPUCache`, `DawnGraphiteCache`, `DawnWebGPUCache`, `Shared Dictionary/cache` — vault content is never touched
-- **Prism Launcher** (`~/.local/share/PrismLauncher`): `cache/*`, `logs/*` — instances are never touched
-- **GNOME Extension Manager** (`~/.var/app/com.mattjakeman.ExtensionManager`): `cache/*`
-- **Clipboard history** (`~/.cache/clipboard-history@alexsaveau.dev`): cleared entirely
+- `~/.zcompdump*` (zsh rebuilds it)
+- `~/.cache/`: only `thumbnails`, `mesa_shader_cache`, `mesa_shader_cache_db`, `fontconfig`, `gstreamer-1.0`, `babl`, `gegl-0.4`, `gnome-software`, `qtshadercache-*`, `event-sound-cache.tdb.*`, `clipboard-history@alexsaveau.dev`; plus `~/.thumbnails`
+- `extra`: `~/.cache/tracker3` (GNOME search index, rebuilt in the background)
+- GNOME Extension Manager's Flatpak cache
+- Desktop leftovers: `Piscine Rules *.mp4`, `PLAY_ME.webloc`, `.DS_Store` (up to 3 levels deep)
+- Not touched: everything else in `~/.cache` (`--analyze` lists it as "left alone")
 
 ### `python`
 
-- `pip` cache (`~/.cache/pip`, `~/.local/share/pip-cache`)
-- `pytest` cache (`~/.cache/pytest`)
-- `mypy` cache (`~/.cache/mypy`)
-- `ruff` cache (`~/.cache/ruff`)
-- `uv` cache (`~/.cache/uv`)
-- `npm` cache (`~/.npm/_cacache`)
-- `yarn` cache (`~/.yarn/cache`)
-- `pnpm` cache (`~/.cache/pnpm`, `~/.local/share/pnpm/store`)
-- `cargo` registry and git cache (`~/.cargo/registry/cache`, `~/.cargo/git/db`)
-- `gem` cache (`~/.gem/ruby/*/cache`)
-- Every `__pycache__` directory under `$HOME` — **except** inside `.venv`
-- Every `.pytest_cache` directory under `$HOME` — **except** inside `.venv`
-- Every `*.pyc` and `*.pyo` file under `$HOME` — **except** inside `.venv`
+- Tool caches: `~/.cache/{pip,mypy,ruff,uv,yarn,pytest,jedi,pnpm}`, `~/.local/share/virtualenv`, `~/.npm/_cacache`, `~/.gem/ruby/*/cache`, and `~/.nvm/.cache` (installed Node versions are kept)
+- `extra`: `~/.local/share/pnpm/store`, `~/.cargo/registry/cache`, `~/.cache/huggingface`
+- Per-project `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache` anywhere under `$HOME`, **except** inside any virtualenv (any folder containing `pyvenv.cfg`, whatever its name) and inside `.git`, `node_modules`, `.cache`, `.config`, `.local`, `.var`, `.npm`, `.nvm`, `.pyenv`, `.cargo`, `.rustup`, `snap`, `.vscode`, `.mozilla`, `.docker`, `.oh-my-zsh`
+- Never touched: `~/.local/share/uv` (Python installs and tools), pip `--user` packages, stray `.pyc` files outside `__pycache__`
 
-### `vscode` (Flatpak — `~/.var/app/com.visualstudio.code`)
+### `tmp`
 
-- Flatpak-level cache
-- `Code/Cache`, `Code/CachedData`, `Code/CachedProfilesData`
-- `Code/GPUCache`, `Code/DawnWebGPUCache`, `Code/DawnGraphiteCache`
-- `Code/logs`, `Code/Crashpad`
-- `Code/Service Worker/CacheStorage` and `Code/Service Worker/ScriptCache` — **only these two subdirs**, never the whole `Service Worker/` folder (`ServiceWorkerDatabase` inside it holds service worker registration metadata for extension background workers)
-- `Code/Shared Dictionary/cache`
-- `Code/CachedExtensionVSIXs` — usually the biggest item
-- `Code/User/History`, `Code/User/workspaceStorage`
-- **Never touched:** `Code/Local Storage/`, `Code/Session Storage/`, `Code/WebStorage/` (extension webviews can persist real settings there), user settings, keybindings, snippets, extensions themselves
+Your own regular files and folders directly in `/tmp`, untouched for 7+ days. Skipped: `krb5cc*`, `*.lock`, `*.sock`, `*.pid`, `.X*`, `.ICE*`, `ssh-*`, `systemd-private-*`, `dbus-*`, `pulse-*`, `keyring-*`, browser temp folders, symlinks, and any folder that contains something recent or a socket/pipe.
 
-### `chrome` (Flatpak — `~/.var/app/com.google.Chrome`)
+### `vscode`
 
-Top-level:
-- Flatpak-level cache
-- `BrowserMetrics/`, `BrowserMetrics-spare.pma`
-- `component_crx_cache/`, `optimization_guide_model_store/`
-- `ShaderCache/`, `GrShaderCache/`
-- `Crash Reports/`, `CrashpadMetrics-active.pma`
-- `segmentation_platform/`, `OnDeviceHeadSuggestModel/`
-- `GraphiteDawnCache/`, `GPUPersistentCache/`
-- `Safe Browsing/`, `Crashpad/`, `WasmTtsEngine/`
-- `CertificateRevocation/`, `ZxcvbnData/`, `ActorSafetyLists/`
-- `OptimizationHints/`, `PKIMetadata/`, `Crowd Deny/`, `SafetyTips/`, `hyphen-data/`
+- `safe`: `Cache`, `CachedData`, `CachedProfilesData`, `GPUCache`, `Code Cache`, `DawnWebGPUCache`, `DawnGraphiteCache`, `logs`, `CachedExtensionVSIXs`, `Crashpad/completed`, `Crashpad/pending`
+- `extra`: `Service Worker/CacheStorage`, `Service Worker/ScriptCache`, `chatDictationRuntime`
+- Never touched: `User/` (settings, keybindings, snippets, `History`, `workspaceStorage`, `globalStorage`), `Backups`, `Local Storage`, `WebStorage`, the extensions folder
 
-Per-profile (`Default/` and every `Profile */`):
-- `Service Worker/CacheStorage/` and `Service Worker/ScriptCache/` — **only these two subdirs** (`ServiceWorkerDatabase` is never touched)
-- `GPUCache/`, `DawnWebGPUCache/`, `DawnGraphiteCache/`
-- `Code Cache/`, `Cache/`, `Application Cache/`
-- `blob_storage/`, `Shared Dictionary/cache/`
-- **Never touched:** `File System/` (used by sandboxed Filesystem API), `Extension State/`, `Local Extension Settings/`, `Extension Scripts/`, history, bookmarks, cookies, passwords, login data, extensions themselves
-- **`extensions_crx_cache/` is intentionally not cleaned** — it sits adjacent to extension install/update bookkeeping and was found to reset extension settings on some machines
+### `chrome` and `brave`
 
-### `firefox` (Flatpak — `~/.var/app/org.mozilla.firefox`)
+Profiles are discovered, not assumed: every folder with a `Preferences` file (`Default`, `Profile N`, `System Profile`, future names), plus the matching folders under the cache root.
 
-- Flatpak-level cache
-- Per-profile (`*.default*`): `cache2/`, `startupCache/`, `shader-cache/`, `thumbnails/`, `OfflineCache/`
-- **Never touched:** `places.sqlite` (history/bookmarks), `logins.json` (saved passwords), cookies, sessionstore, preferences
+- Root level: `ShaderCache`, `GrShaderCache`, `GraphiteDawnCache`, `GPUPersistentCache`, `component_crx_cache`, `BrowserMetrics`, `BrowserMetrics-spare.pma`, `Crash Reports`
+- Per profile: `Cache`, `Code Cache`, `GPUCache`, `DawnWebGPUCache`, `DawnGraphiteCache`, `Media Cache`, `Shared Dictionary/cache`
+- `extra`: `Service Worker/CacheStorage`, `Service Worker/ScriptCache`, `blob_storage`, `Application Cache`, `optimization_guide_model_store`, `OnDeviceHeadSuggestModel`, `segmentation_platform`, `WasmTtsEngine`
+- Never touched: the `Service Worker` folder itself and `ServiceWorkerDatabase` (registrations of every extension's background worker), `File System`, `IndexedDB`, `Local Storage`, `Session Storage`, `Sessions`, `Extensions`, `Extension State`, `Local Extension Settings`, `Extension Scripts`, `History`, `Bookmarks`, `Cookies`, `Login Data`, `Web Data`, `Preferences`, `Local State`, `Safe Browsing`, `extensions_crx_cache` (extension bookkeeping)
+- Chrome's remaining space is mostly website data (`File System`, `IndexedDB`). Remove big sites yourself from `chrome://settings/content/all`.
 
-### `brave` (Flatpak — `~/.var/app/com.brave.Browser`)
+### `firefox` and `zen`
 
-- Flatpak-level cache
-- `ShaderCache/`, `GrShaderCache/`, `Crash Reports/`
-- Per-profile (`Default/` and every `Profile */`):
-  - `Service Worker/CacheStorage/` and `Service Worker/ScriptCache/` — only these two subdirs
-  - `GPUCache/`, `DawnWebGPUCache/`, `DawnGraphiteCache/`
-  - `Code Cache/`, `Cache/`, `Application Cache/`, `blob_storage/`
-  - **`File System/` is intentionally not cleaned** (backs sandboxed Filesystem API, extensions/web apps can persist real data there)
-- **Never touched:** Login Data, History, Cookies, Sessions, extension settings/storage
+Profiles come only from `profiles.ini` (nothing is guessed; no profile means "skipped, with the reason").
 
-### `discord` (Flatpak — `~/.var/app/com.discordapp.Discord`)
+- Per profile and per matching cache folder: `cache2`, `startupCache`, `shader-cache`, `thumbnails`; `extra`: `OfflineCache`
+- Never touched: `storage/`, `places.sqlite`, `logins.json`, `key4.db`, cookies, session store, `prefs.js`, extensions
 
-- Flatpak-level cache
-- `discord/Cache/`, `discord/Code Cache/`, `discord/GPUCache/`
-- `discord/DawnWebGPUCache/`, `discord/DawnGraphiteCache/`
-- `discord/Service Worker/CacheStorage/` and `discord/Service Worker/ScriptCache/` — only these two subdirs
-- `discord/blob_storage/`, `discord/Crash Reports/`
-- **Never touched:** login token, account data
+### `discord`, `spotify`, `obsidian`
 
-### `spotify` (Flatpak — `~/.var/app/com.spotify.Client`)
+- `Cache`, `Code Cache`, `GPUCache`, `DawnWebGPUCache`, `DawnGraphiteCache`, `Crash Reports` (Obsidian also `Shared Dictionary/cache`)
+- `extra`: `Service Worker/CacheStorage`, `Service Worker/ScriptCache`, `blob_storage`
+- Never touched: logins and settings; Spotify's offline music (`~/.cache/spotify/Storage`); Obsidian vaults and `.obsidian` folders
 
-- Flatpak-level cache
-- `spotify/Cache/`, `spotify/Code Cache/`, `spotify/GPUCache/`
-- `spotify/Service Worker/CacheStorage/` and `spotify/Service Worker/ScriptCache/` — only these two subdirs
-- `spotify/blob_storage/`, `spotify/Browser/Cache/`
-- **Never touched:** saved credentials, local preferences
+### `prism`
 
-### `zen` (Flatpak — `~/.var/app/app.zen_browser.zen`)
+- `safe`: `logs`, `cache`. `extra`: `assets`, `libraries`, `java` (re-downloaded at the next game launch, so internet is needed)
+- Never touched: `instances` (worlds, mods), `accounts.json`, `prismlauncher.cfg`
 
-Zen Browser is Firefox-based (Gecko engine), so the layout mirrors Firefox exactly.
+### `trash` (only with `--trash` or `-o trash`)
 
-- Flatpak-level cache
-- Per-profile (`*.default*` under `.zen/` or `zen/`): `cache2/`, `startupCache/`, `shader-cache/`, `thumbnails/`, `OfflineCache/`
-- **Never touched:** `places.sqlite`, `logins.json`, cookies, sessionstore, `zen-themes.json`, preferences
+Empties `Trash/files`, `Trash/info` and `Trash/expunged` but keeps the folders. It lists what goes and asks first; without a terminal and without `--yes` it answers no.
 
 ## Wipe mode (`--wipe` / `-w`)
 
-`--wipe` is the only destructive mode in the script. Unlike every safe category above (which only removes regenerable cache and junk), `--wipe` **permanently deletes an entire app's local Flatpak data directory**, including everything that is *not* regenerated: saved logins, history, settings, keybindings, snippets, installed extensions, bookmarks, cookies, sessions — everything the app has ever stored.
+`--wipe` is the only mode that deletes an app's real data (logins, history, sessions, settings). It never runs as part of `--safe`, never uninstalls the app, and **never targets an app you did not name**.
 
-**`--wipe` never runs unless you pass it explicitly.** It never runs as part of `--safe`/`-s`. It never uninstalls the app itself — the app stays installed, only its data is gone.
-
-### Supported apps for `--wipe`
-
-| App flag | Directory wiped |
+| App flag | What is removed |
 |---|---|
-| `--firefox` | `~/.var/app/org.mozilla.firefox` |
-| `--brave` | `~/.var/app/com.brave.Browser` |
-| `--discord` | `~/.var/app/com.discordapp.Discord` |
-| `--spotify` | `~/.var/app/com.spotify.Client` |
-| `--zen` | `~/.var/app/app.zen_browser.zen` |
-| `--chrome` | `~/.var/app/com.google.Chrome` |
-| `--vscode` | `~/.var/app/com.visualstudio.code` |
+| `--chrome` | Flatpak: `~/.var/app/com.google.Chrome`. Native: `~/.config/google-chrome` and `~/.cache/google-chrome` |
+| `--brave` | Flatpak: `~/.var/app/com.brave.Browser`. Native: `~/.config/BraveSoftware/Brave-Browser` and its cache |
+| `--firefox` | Flatpak: `~/.var/app/org.mozilla.firefox`. Native: the profile folder (`~/.mozilla/firefox`) and `~/.cache/mozilla/firefox` |
+| `--zen` | Flatpak: `~/.var/app/app.zen_browser.zen`. Native: `~/.zen` and `~/.cache/zen` |
+| `--discord` | Flatpak: `~/.var/app/com.discordapp.Discord`. Native: `~/.config/discord` and `~/.cache/discord` |
+| `--spotify` | Flatpak: `~/.var/app/com.spotify.Client`. Native: `~/.config/spotify` and `~/.cache/spotify` |
+| `--vscode` | Flatpak: `~/.var/app/com.visualstudio.code`. Native: `~/.config/Code` (extensions in `~/.vscode` only with `--with-extensions`) |
 
-Combine as many app flags as you like: `--wipe --brave --discord --zen`. If you pass `--wipe` with **no app flag**, it targets all seven apps — the script prints a warning before doing so.
+Obsidian and Prism cannot be wiped (they hold vaults and worlds). Snap installs are wiped from their `~/snap/<name>` config and cache folders.
 
-Before wiping each app, the script shows its path and size and asks for confirmation. Apps that aren't installed are skipped with a note, and a declined app prints `↷ Skipped <app>`:
+- Before deleting, it lists every path with its size and asks `y/N` per app. `--yes` pre-answers this **only for apps you named**.
+- `--all` wipes every supported app: it ignores `--yes`, needs a terminal, and requires you to type `wipe all`.
+- An app that is **running is never wiped** ("close it first, skipped").
+- `--safe-dry-run` previews a wipe without any prompt or deletion.
 
+```text
+  ▌ Wipe           WIPE   Removes an app's whole local data  (history, logins, sessions, settings)
+    !    1.1G  wipe  /home/you/.config/BraveSoftware/Brave-Browser
+      └ full wipe of Brave data (apt)
+    ? Wipe Brave? Its history, logins and settings are gone for good. [y/N]
 ```
-  ▌ Wipe         WIPE    Full data wipe  (profiles, history, logins, sessions & settings)
-
-    ⚠ Brave  wipes history, logins, sessions, everything
-      Path   ~/.var/app/com.brave.Browser
-      Size   1.2G
-    ? Wipe Brave? [y/N]
-```
-
-### Flags that affect `--wipe`
-
-| Flag | Effect |
-|---|---|
-| `--wipe` alone (no app flags, no `-s`) | Targets all 7 apps, `[y/N]` prompt per app, nothing else runs |
-| `--wipe --firefox` (or any combo of app flags) | Targets only the named app(s) |
-| `--wipe -s` (or `--safe`) | Runs the full safe clean first, then wipes the targeted app(s) |
-| `--yes` / `-y` | Skips all `[y/N]` prompts — wipes immediately |
-| `--safe-dry-run` / `-sdr` | Reports what would be wiped per app (size), asks no prompts, deletes nothing |
-| any app flag without `--wipe` | **Error** — exits with a message |
 
 ## Safety guarantees
 
-- **Extension data is never touched** by any safe category. `Service Worker/` is only ever cleaned via its `CacheStorage/` and `ScriptCache/` subdirs — never as a whole folder, because `ServiceWorkerDatabase` inside it holds MV3 extension background worker registrations. `File System/`, `Extension State/`, `Local Extension Settings/`, and `Extension Scripts/` are never touched anywhere in the script.
-- **`*.log` exclusion inside config trees** — the stray-log sweep in `general` explicitly skips `~/.config/*` and `~/.var/app/*/config/*` because LevelDB (used by Chrome, Brave, Discord, Electron apps for IndexedDB and extension storage) names its live uncommitted data files `*.log`. Deleting them corrupts or silently resets those stores.
-- **`.venv` exclusion** — `__pycache__`, `.pytest_cache`, `*.pyc`, and `*.pyo` cleanup never touches anything inside a `.venv` directory.
-- **No app is ever uninstalled.** `--wipe` only deletes data under the Flatpak data directory. The app itself remains installed.
-- **Docker is never touched** in any mode.
-- Every deletion path is size-checked before anything is removed. Paths with 0 bytes or that don't exist are silently skipped.
-- `--safe-dry-run`/`-sdr` walks the full selected scope and reports sizes without calling `rm` anywhere, and skips all wipe confirmation prompts.
-- `--analyze`/`-a` never deletes anything — it only reads and reports.
-- A per-category summary (found vs. freed for `general`, `python`, `vscode`, `chrome`, `firefox`, `brave`, `discord`, `spotify`, `zen`, and `wipe`) is printed at the end of every run, along with available storage before and after, and the actual disk-space delta on real (non-dry-run) runs.
-- **Accurate dry-runs:** a dry-run never counts the same bytes twice (for example a `.pyc` inside a `__pycache__` that was already counted), so "would free" matches what a real run frees.
+- **Allow-list, not wildcards.** The old rules that matched live state are gone: `~/.42*`, "everything in `~/.cache`", "every `*.log` under `$HOME`" (LevelDB stores name live data files `*.log`), stray `.pyc` files, and blanket `/tmp` deletion.
+- **Independent guard.** Every target must pass `guard_target` twice (planning and just before deletion): absolute path, no `..`, parent directory resolves inside your home (or `/tmp` for temp files), never `$HOME` or a top-level folder, never a profile/config root, extension folder, vault, virtualenv or personal folder (`Documents`, `Downloads`…), never a protected file name (`Login Data`, `Cookies`, `places.sqlite`, `*.ldb`, `krb5cc*`, `*.sock`…), never inside protected data directories (`IndexedDB`, `Extensions`, `workspaceStorage`, `instances`…).
+- **Symlinks** are skipped, never followed. Paths with spaces and unusual characters are handled exactly.
+- **Apps that are running:** `extra` items are skipped; wipes are refused.
+- **Dry-run equals the plan.** `--safe-dry-run` performs no deletion at all and counts overlapping targets once.
+- **Honest numbers.** Freed space is measured per target (disk blocks), failures are reported with the error and exit code `1`, and the real disk delta is shown separately.
+- **Robust environment.** System tools are resolved from standard directories first, so a broken `PATH` (or `env -i`, or a graphical launcher) still works. Shell config files are never read or modified. No Python or other runtime is needed.
+- **No app is ever uninstalled.** Docker is never touched.
+- `--analyze` only reads.
+
+## Tests
+
+`Kleenex-tests/run_tests.sh` runs 91 checks against mock machines built by `fixture.sh` (never your real home): syntax and ShellCheck, `PATH` variants, missing tools and apps, APT/Flatpak/AppImage detection, paths with spaces, broken symlinks, overlapping targets, dry-runs leaving the tree byte-identical, rejected `--wipe` combinations, running-app handling, a 57-case guard table, and real runs that verify every protected file survives. Results are in `Kleenex-tests/results.txt`.
+
+## Limitations
+
+- Snap and Brave-Snap paths, and system Flatpak installations other than the default ones, are built from documented layouts and have not been verified on a real install.
+- Detection of an AppImage relies on its file name containing the app name.
+- The `~/.42*` cleanup was removed because no safe 42-specific path could be verified; the allow-list can be extended in the planners.
